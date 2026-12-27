@@ -1,0 +1,76 @@
+{
+  "name": "daft-typescript",
+  "version": "0.1.0",
+  "description": "Build lazy multimodal DataFrame pipelines for images, text, audio, video and embeddings in TypeScript.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "FEATURES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "npm run build && npm run typecheck && node --test test/*.test.mjs",
+    "test:parity": "npm run build && node reference/compare.mjs",
+    "test:package": "node scripts/package.mjs",
+    "test:local": "npm run build && node --test reference/media.mjs",
+    "demo": "npm run build && node examples/search.mjs",
+    "format": "prettier --write src test scripts reference/*.mjs examples package.json tsconfig*.json README.md FEATURES.md",
+    "prepack": "npm run build",
+    "bench": "npm run build && node --max-old-space-size=96 scripts/bench.mjs"
+  },
+  "dependencies": {
+    "arrow-typescript": ">=0.1",
+    "csv-parse": ">=5",
+    "csv-stringify": ">=6",
+    "gifuct-js": ">=2",
+    "htmlparser2": ">=9",
+    "jpeg-js": ">=0.4",
+    "lance-typescript": ">=0.4",
+    "parquet-typescript": ">=0.3",
+    "pgsql-ast-parser": ">=11",
+    "pngjs": ">=7",
+    "pytorch-typescript": ">=0.1",
+    "unpdf": ">=1"
+  },
+  "peerDependencies": {
+    "ffmpeg-typescript": ">=0.1",
+    "imagemagick-typescript": ">=0.1",
+    "ray-typescript": ">=0.1"
+  },
+  "peerDependenciesMeta": {
+    "ffmpeg-typescript": {
+      "optional": true
+    },
+    "imagemagick-typescript": {
+      "optional": true
+    },
+    "ray-typescript": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": ">=0.1",
+    "@types/node": ">=22.15",
+    "@types/pngjs": ">=6",
+    "prettier": ">=3",
+    "ray-typescript": ">=0.1",
+    "typescript": ">=5.9"
+  }
+}

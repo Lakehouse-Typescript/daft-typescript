@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "skipLibCheck": false,
+    "paths": {
+      "daft-typescript": ["./src/index.ts"]
+    }
+  },
+  "include": ["src", "test/*.ts"]
+}

@@ -1,0 +1,315 @@
+import { Accumulator } from "./aggregate.js";
+import {
+  context,
+  key,
+  integer,
+  namesOf,
+  project,
+  requireColumns,
+  rowsFromColumns,
+  unique,
+  type Context,
+  type Row,
+} from "./core.js";
+import { Batch, type Expr, refs } from "./expr.js";
+
+export interface Plan {
+  label: string;
+  names?: string[];
+  parents: Plan[];
+  top?: (n: number) => Plan;
+  run: (ctx: Context) => AsyncIterable<Batch>;
+}
+export type Source = (ctx: Context) => Iterable<Row> | AsyncIterable<Row>;
+export function explain(plan: Plan, depth = 0): string {
+  return [
+    "  ".repeat(depth) + plan.label,
+    ...plan.parents.map((p) => explain(p, depth + 1)),
+  ].join("\n");
+}
+export async function* batches(
+  rows: Iterable<Row> | AsyncIterable<Row>,
+  ctx: Context,
+  columns?: readonly string[],
+): AsyncGenerator<Batch> {
+  let names = columns && unique(columns),
+    buffer: Row[] = [],
+    sent = false;
+  for await (const row of rows) {
+    ctx.signal?.throwIfAborted();
+    if (!row || typeof row !== "object" || Array.isArray(row))
+      throw new TypeError("Expected row objects");
+    names ??= unique(namesOf([row]));
+    if (!columns)
+      for (const name of Object.keys(row))
+        if (!names.includes(name))
+          throw new Error(
+            `Unexpected field "${name}". Supply columns for streams with optional fields.`,
+          );
+    buffer.push(project(row, names));
+    if (buffer.length === ctx.batchSize) {
+      yield new Batch(names, buffer, ctx);
+      sent = true;
+      buffer = [];
+    }
+  }
+  if (!sent || buffer.length) yield new Batch(names ?? [], buffer, ctx);
+}
+export function scan(
+  label: string,
+  source: Source,
+  names?: readonly string[],
+): Plan {
+  return {
+    label,
+    names: names && unique(names),
+    parents: [],
+    run: (ctx) => batches(source(ctx), ctx, names),
+  };
+}
+export async function materialize(
+  plan: Plan,
+  ctx: Context = context(),
+): Promise<Batch> {
+  const rows: Row[] = [];
+  let names: string[] = [];
+  for await (const batch of plan.run(ctx)) {
+    ctx.signal?.throwIfAborted();
+    names = batch.names;
+    for (const row of batch.rows) rows.push(row);
+  }
+  return new Batch(names, rows, ctx);
+}
+
+function* split(b: Batch, ctx: Context) {
+  if (b.rows.length <= ctx.batchSize) {
+    yield b;
+    return;
+  }
+  for (let i = 0; i < b.rows.length; i += ctx.batchSize)
+    yield new Batch(b.names, b.rows.slice(i, i + ctx.batchSize), ctx);
+}
+export function transform(
+  parent: Plan,
+  label: string,
+  fn: (b: Batch, ctx: Context) => Promise<Batch>,
+  options: { global?: boolean; uses?: string[]; preservesNames?: boolean } = {},
+): Plan {
+  return {
+    label,
+    names: options.preservesNames ? parent.names : undefined,
+    parents: [parent],
+    async *run(ctx) {
+      const projection =
+        ctx.projection && options.uses
+          ? [...new Set([...ctx.projection, ...options.uses])]
+          : undefined;
+      const input = { ...ctx, projection };
+      if (options.global) {
+        yield* split(await fn(await materialize(parent, input), ctx), ctx);
+        return;
+      }
+      for await (const b of parent.run(input)) {
+        ctx.signal?.throwIfAborted();
+        yield* split(await fn(b, ctx), ctx);
+      }
+    },
+  };
+}
+export function selectPlan(
+  plan: Plan,
+  expressions: Expr[],
+  extend = false,
+): Plan {
+  unique(expressions.map((e) => e.name));
+  const aggregate = expressions.some((e) => e.scope === "aggregate");
+  if (
+    aggregate &&
+    !extend &&
+    expressions.some((e) => e.scope === "row" || e.scope === "window")
+  )
+    throw new Error("Use over() to project aggregates alongside rows");
+  if (aggregate && !extend && expressions.every((e) => e.reducer))
+    return aggregatePlan(plan, [], expressions);
+  const wildcard = (e: Expr) => e.name === "*" && e.refs.includes("*");
+  const projectAll = expressions.some(wildcard);
+  const outputs = expressions.map((e) => e.name);
+  const resolve = (input: string[]) =>
+    extend
+      ? [...new Set([...input, ...outputs])]
+      : unique(expressions.flatMap((e) => (wildcard(e) ? input : [e.name])));
+  const known = plan.names
+    ? resolve(plan.names)
+    : !extend && !projectAll
+      ? outputs
+      : undefined;
+  const label = `${extend ? "WithColumns" : aggregate ? "Aggregate" : "Select"} [${outputs.join(", ")}]`;
+  return {
+    label,
+    parents: [plan],
+    names: known,
+    async *run(ctx) {
+      // Avoid computing unused expressions, especially media decodes and remote calls.
+      const items = expressions.filter(
+        (e) =>
+          !wildcard(e) && (!ctx.projection || ctx.projection.includes(e.name)),
+      );
+      const passthrough = extend || projectAll;
+      const required = refs(items);
+      if (passthrough && ctx.projection) {
+        for (const n of ctx.projection)
+          if (!outputs.includes(n) && !required.includes(n)) required.push(n);
+      }
+      const projection =
+        (passthrough && !ctx.projection) || !required.length
+          ? undefined
+          : required;
+      const scalar = aggregate && !extend;
+      const global =
+        scalar ||
+        items.some((e) => e.scope === "aggregate" || e.scope === "window");
+      const input = { ...ctx, projection };
+      const evaluate = async (b: Batch) => {
+        const all = resolve(b.names);
+        const names = ctx.projection ?? all;
+        requireColumns(all, names);
+        if (ctx.schemaOnly) return new Batch(names, [], ctx);
+        const values = await Promise.all(
+          items.map((e) => (scalar ? b.eval(e) : b.vector(e))),
+        );
+        const computed = new Map(items.map((e, j) => [e.name, values[j]]));
+        const rows = rowsFromColumns(
+          names,
+          names.map((name) => computed.get(name)),
+          0,
+          scalar ? 1 : b.rows.length,
+          b.rows,
+        );
+        return new Batch(names, rows, ctx);
+      };
+      if (global && !ctx.schemaOnly)
+        yield* split(await evaluate(await materialize(plan, input)), ctx);
+      else for await (const b of plan.run(input)) yield await evaluate(b);
+    },
+  };
+}
+export function slicePlan(plan: Plan, offset: number, limit?: number): Plan {
+  integer(offset, "offset");
+  if (limit != null) integer(limit, "limit");
+  if (plan.top && limit && offset === 0) return plan.top(limit);
+  return {
+    label: limit == null ? `Offset ${offset}` : `Limit ${limit}`,
+    parents: [plan],
+    names: plan.names,
+    async *run(ctx) {
+      if (limit === 0 && plan.names) {
+        yield new Batch(plan.names, [], ctx);
+        return;
+      }
+      let skip = offset,
+        remaining = limit ?? Infinity,
+        sent = false,
+        names: string[] = [];
+      const input = {
+        ...ctx,
+        schemaOnly: ctx.schemaOnly || limit === 0,
+        batchSize: Math.max(1, Math.min(ctx.batchSize, skip + remaining)),
+      };
+      for await (const b of plan.run(input)) {
+        names = b.names;
+        const start = Math.min(skip, b.rows.length);
+        skip -= start;
+        const rows = b.rows.slice(start, start + remaining);
+        if (rows.length) {
+          remaining -= rows.length;
+          yield new Batch(names, rows, ctx);
+          sent = true;
+        }
+        if (!remaining) break;
+      }
+      if (!sent) yield new Batch(names, [], ctx);
+    },
+  };
+}
+export function cachePlan(parent: Plan): Plan {
+  let snapshot: Promise<Batch> | undefined;
+  return {
+    label: "Cache",
+    parents: [parent],
+    names: parent.names,
+    async *run(ctx) {
+      if (ctx.schemaOnly && !snapshot) {
+        yield* parent.run(ctx);
+        return;
+      }
+      snapshot ??= materialize(parent, { ...ctx, projection: undefined }).catch(
+        (e) => {
+          snapshot = undefined;
+          throw e;
+        },
+      );
+      const batch = await snapshot;
+      yield* batches(batch.rows, ctx, batch.names);
+    },
+  };
+}
+
+export function aggregatePlan(parent: Plan, keys: Expr[], aggs: Expr[]): Plan {
+  const names = unique([...keys, ...aggs].map((e) => e.name));
+  const reducers = aggs.map((e) => e.reducer!);
+  const inputs = reducers.map((r) => r.input);
+  const needed = refs([...keys, ...inputs]);
+  const label =
+    (keys.length
+      ? "GroupBy [" + keys.map((e) => e.name).join(", ") + "] "
+      : "") +
+    "Aggregate [" +
+    aggs.map((a) => a.name).join(", ") +
+    "]";
+  function start(values: unknown[]) {
+    return {
+      values,
+      states: reducers.map((r) => new Accumulator(r.op, r.ddof)),
+    };
+  }
+  return {
+    label,
+    names,
+    parents: [parent],
+    async *run(ctx) {
+      const groups = new Map<string, ReturnType<typeof start>>();
+      const global = keys.length ? undefined : start([]);
+      if (global) groups.set("", global);
+      for await (const batch of parent.run({
+        ...ctx,
+        projection: needed.length ? needed : undefined,
+      })) {
+        const keyVectors = await batch.vectors(keys);
+        const data = await batch.vectors(inputs);
+        for (let i = 0; i < batch.rows.length; i++) {
+          let group = global;
+          if (!group) {
+            // A single key needs a tuple only when its group is created.
+            const values =
+              keys.length > 1 ? keyVectors.map((v) => v[i]) : undefined;
+            const groupKey = key(values ?? keyVectors[0][i]);
+            group = groups.get(groupKey);
+            if (!group) {
+              group = start(values ?? [keyVectors[0][i]]);
+              groups.set(groupKey, group);
+            }
+          }
+          for (let j = 0; j < group.states.length; j++)
+            group.states[j].add(data[j][i]);
+        }
+      }
+      function* rows() {
+        for (const { values, states } of groups.values()) {
+          const result = [...values, ...states.map((s) => s.finish())];
+          yield Object.fromEntries(names.map((name, i) => [name, result[i]]));
+        }
+      }
+      yield* batches(rows(), ctx, names);
+    },
+  };
+}

@@ -1,0 +1,120 @@
+# Feature guide
+
+[Daft TypeScript](README.md) runs a local, lazy DataFrame plan. Its API uses camelCase with selected Python aliases such as `from_pydict`, `with_column`, `groupby`, `to_pylist` and `read_parquet`. Import functions individually or use the `functions` namespace.
+
+## Rows, expressions and types
+
+| Task              | API                                                                                                                                            |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Start from memory | `fromRows`, `fromColumns`, `fromArrow`, `range`                                                                                                |
+| Supply a source   | `fromSource(ctx => iterable, columns)` accepts synchronous and asynchronous iterables. A source factory gives each execution a fresh iterator. |
+| Project columns   | `select`, `withColumn`, `withColumns`, `rename`, `exclude`, `drop`                                                                             |
+| Inspect a plan    | `explain`, `columnNames`, `schema`, `describe`, `summarize`, `head`, `show`                                                                    |
+| Consume results   | `collect`, `iterRows`, `intoBatches`, `toColumns`, `toArrow`, `countRows`                                                                      |
+| Reuse results     | `cache` shares an in-flight execution and retries after a failed execution.                                                                    |
+
+Use strings as column names in selections and grouping keys. Expression operands use ordinary JavaScript values as literals. Write `col("price").mul(col("units"))` to combine columns and `col("price").mul(2)` to scale a column. `lit(value)` constructs a literal expression. `withColumns` evaluates each field against the input frame. Chain two calls when the second expression depends on a newly created column.
+
+Missing row fields and `undefined` become `null`. A predicate keeps rows that evaluate to true. Comparisons propagate nulls, `eqNullSafe` matches two nulls, and `and` and `or` use three-valued logic. `when(condition, value).otherwise(fallback)` returns null for a null condition. SQL CASE evaluates a null condition as a fallthrough. `isNull`, `notNull`, `fillNull`, `coalesce`, `isNaN`, `fillNaN`, `dropNull` and `dropNaN` handle missing or floating-point values.
+
+| Expression family | Examples                                                                                                                                                                |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Numbers           | `add`, `sub`, `mul`, `div`, `tryDivide`, `mod`, `pow`, `sqrt`, `abs`, `round`, `floor`, `ceil`, `clip`, `log`, `exp`                                                    |
+| Predicates        | `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `between`, `isIn`, `and`, `or`, `not`                                                                                             |
+| Text              | `.str.lower()`, `upper`, `strip`, `length`, `lengthBytes`, `normalize`, `contains`, `startsWith`, `endsWith`, `match`, `replace`, `extract`, `split`, `slice`, `json`   |
+| Nested data       | `struct`, `makeList`, `get`, `.list.length()`, `count`, `get`, `contains`, `distinct`, `sort`, `slice`, `flatten`, `join`, `map`, `filter`, `sum`, `min`, `max`, `mean` |
+| UTC time          | `.dt.year()`, `month`, `day`, `dayOfWeek`, `hour`, `minute`, `second`, `date`, `epochMs`                                                                                |
+| Conversion        | `cast` validates a conversion. `tryCast` produces null for failed conversions. JavaScript numbers use double precision, and `bigint` preserves wide integers.           |
+
+## Relational operations
+
+`sort` accepts one or more keys with scalar or per-key `desc` and `nullsFirst` settings. Ascending order places nulls last and descending order places them first by default. Ties preserve input order. `distinct` retains the first occurrence. `sample(fraction, seed)` provides repeatable Bernoulli sampling. `offset` and `limit` slice a result.
+
+`groupBy(...keys).agg(...expressions)` and `agg(...expressions)` accept named reductions. Use `countRows()` for the full row count and `col("x").count()` for valid values. Grouped `count()` counts valid values in each non-key column. Other reductions include sum, product, min, max, mean, median, percentile, sample variance and standard deviation, distinct count, first and last, list and set collection, and custom `aggregate` callbacks. Lists preserve nulls and order. Sets retain distinct valid values. `stddev(ddof)` and `variance(ddof)` use a default correction of one.
+
+```ts
+import { col, fromRows, lag, rowNumber } from "daft-typescript";
+
+const readings = fromRows([
+  { meter: "a", t: 1, value: 4 },
+  { meter: "a", t: 2, value: 6 },
+]);
+const w = { partitionBy: "meter", orderBy: "t" };
+const history = readings.withColumns({
+  sequence: rowNumber().over(w),
+  previous: lag("value").over(w),
+  running: col("value")
+    .sum()
+    .over({ ...w, rows: [null, 0] }),
+});
+console.log(await history.collect());
+```
+
+Window bounds are inclusive offsets from the current row. A null bound extends to the corresponding partition edge. The default frame covers the whole partition. `rank`, `denseRank` and `lead` also accept `.over(w)`. Output rows keep their original order.
+
+| Combination                                        | Semantics                                                                                                                                                                                                                                         |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `join(right, { on, how })`                         | Inner, left, right, outer, semi, anti and cross joins. Use `leftOn` and `rightOn` for different key names. Shared keys coalesce. Conflicting right fields use `right.` or a supplied prefix or suffix. `nullEqualsNull` opts into matching nulls. |
+| `joinAsof(right, { on, by, strategy, tolerance })` | Match numbers or dates within each group. Backward selects the latest prior or equal time. Forward selects the earliest equal or later time. Nearest favors the later time on ties. Date tolerance uses milliseconds.                             |
+| `concat`, `unionAll`, `union`                      | Concatenate like-named fields in the same order, with distinct output for union. `unionByName` and `unionAllByName` align names and fill gaps with nulls.                                                                                         |
+| `intersect`, `exceptDistinct`                      | Set intersection and difference. `intersectAll` and `exceptAll` preserve multiplicities.                                                                                                                                                          |
+| `explode`                                          | Expand one list or several equally sized lists. Empty and null lists yield a null row by default. Options include `indexColumn` and `ignoreEmptyAndNull`.                                                                                         |
+| `pivot`, `unpivot`                                 | Aggregate values into named fields or turn fields into variable and value columns.                                                                                                                                                                |
+
+## Execution and memory
+
+The execution defaults are 256 rows per batch and eight concurrent callbacks per scalar expression. Pass `{ batchSize, concurrency, signal }` to `collect`, `intoBatches` or `iterRows`. An AbortSignal reaches sources, downloads, user functions and Ray task cancellation.
+
+- Row projections, filters, limits and explosions consume batches. Column selection can prune unused work and push projected fields into Arrow, Parquet and Lance scans.
+- Direct sums, counts, means, extrema, products, variance and standard deviation keep running state per group. Exact distinct sets, median and list collection retain their values. Custom aggregate callbacks receive a materialized group.
+- Hash and as-of joins index the right input. `sort(...).limit(k)` uses a bounded heap for row keys. Full sorting, windows, set combinations, pivot, schema inspection, Arrow conversion and inferred Parquet writes materialize their inputs.
+- `map` supports asynchronous one-to-one transformations. Expression `mapBatches` returns one result per eligible value. DataFrame `mapBatches` accepts a different output row count. Set `columns` for an explicit output schema. `udf` and `batchUdf` turn reusable functions into expression builders.
+- Expressions skip null inputs by default. Set `skipNulls: false` to pass them to a callback. `onError: "null"` isolates row failures for scalar calls and batch failures for batch calls.
+- `rayBatches(runtime, task)` sends batches to a registered Ray TypeScript worker module. The calling application owns the runtime. See [the worker example](examples/ray.mjs).
+
+## Files and storage
+
+Local readers accept individual paths, ordered path lists and globs. `file:` URLs are supported by the file helpers. File references and HTTP(S) downloads use a 128 MiB default byte cap and a 30-second timeout. Supply trusted paths and URLs. Applications can validate allowed locations before opening references.
+
+| Format  | Reading and writing                                                                                                                                                                                                                                                                               |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Files   | `fromGlobPath` lists names, sizes and kinds. `readFiles` produces path and deferred file columns. `readBlobFiles` loads bytes. `readText` returns lines or whole files.                                                                                                                           |
+| CSV     | `readCsv` handles quoting, multiline values, headers, custom delimiters, null markers and optional scalar inference. `writeCsv` writes batches with an optional header.                                                                                                                           |
+| JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for an array document. JSON Lines infers fields from the first 100 rows. Supply `inferRows` or `columns` to control schema discovery. JSON output represents bigints as strings and byte arrays as base64.                |
+| Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. Timestamp values use integer ticks. Dates written through inference use UTC milliseconds.                                                                                                     |
+| Parquet | `readParquet` accepts byte ranges, paths and lazy file listings with projection, filters and read limits. Timestamps retain ticks by default. Use `timestamps: "date"` for top-level Date values at millisecond resolution. `writeParquet` infers nested schemas or streams rows against an explicit schema. |
+| Lance   | `writeLance` creates a local dataset. Float32Array embeddings become fixed-size lists. Use `embeddings: { vec: 3 }` for ordinary number arrays. `readLance` scans fields or runs nearest-neighbor search by L2, cosine or dot product.                                                            |
+
+CSV, JSON, IPC and Parquet writes stage a temporary file alongside the destination. New paths are the default. Set `overwrite: true` for atomic replacement after a successful write. Encode large media to bytes or project features before persistence.
+
+## Media and models
+
+| Value     | Native pipeline                                                                                                                                                                                                                                       |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Image     | Decode PNG and JPEG to packed RGBA8. Crop, resize with bilinear or nearest sampling, grayscale, calculate a 64-bit difference hash, encode PNG or JPEG, and convert to HWC or CHW tensors with 1, 3 or 4 channels.                                    |
+| Audio     | Decode PCM and float WAV to interleaved Float64 samples. Inspect metadata and RMS, trim, mix down, resample with linear interpolation and encode PCM16 WAV.                                                                                           |
+| Video     | Decode animated GIF frames with disposal and timing. Sample every nth frame, select a time interval, and retain source indices and timestamps.                                                                                                        |
+| Document  | Decode text, Markdown, HTML and PDF. Extract text and pages, or split Unicode text into overlapping chunks. Strings are document content. Use a FileRef or bytes for files.                                                                           |
+| Tensor    | Use PyTorch TypeScript for shape changes, stacking and gradient-free batched inference. `tensor.infer` accepts a function or a model with `forward`. Set inference mode on a trained model before use.                                                |
+| Embedding | Supply a batch callback to `embedText` or `embedImage`. Validate dimensions and finite values, normalize and compare by dot product, cosine similarity, cosine distance, Euclidean distance or Manhattan distance. Zero-norm cosine results are null. |
+
+The optional codec argument accepts the installed TypeScript modules directly. The [local adapter suite](reference/media.mjs) exercises MP4 I-PCM video, FLAC samples and TIFF images. Format coverage follows each codec's supported profiles.
+
+```ts
+import * as ffmpeg from "ffmpeg-typescript";
+import * as magick from "imagemagick-typescript";
+import { decodeAudio, decodeImage, decodeVideo } from "daft-typescript";
+
+const audio = decodeAudio("flac", { codec: ffmpeg }).audio.metadata();
+const still = decodeImage("tiff", { codec: magick }).image.resize(96, 96);
+const frames = decodeVideo("mp4", { codec: ffmpeg }).video.frames({
+  every: 5,
+  timestamps: true,
+});
+```
+
+Images default to 16,777,216 pixels, audio to 32 million interleaved samples, and video to 1,000 frames and 48 million total pixels. Built-in readers check dimensions or sample counts before allocating decoded buffers. Optional codecs apply their own decode budgets, followed by checks on returned media. Video decoding holds the full clip in memory. Use short clips and adjust batch sizes to the available memory.
+
+## SQL
+
+`sql(text, tables)` accepts SELECT statements over explicitly registered tables. Supported constructs include unqualified fields, aliases, arithmetic, comparisons, boolean logic, null checks, BETWEEN, CASE, common scalar and aggregate functions, JOIN USING, CROSS JOIN, WHERE, GROUP BY columns, DISTINCT, projection-based ORDER BY, LIMIT, OFFSET, UNION and UNION ALL. Use `sqlExpr` for an individual expression. The parser builds a syntax tree and the planner resolves each operation to DataFrame expressions.

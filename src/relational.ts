@@ -1,0 +1,511 @@
+import {
+  integer,
+  key,
+  listValue,
+  project,
+  requireColumns,
+  unique,
+  valueAt,
+  type Row,
+} from "./core.js";
+import { Batch, exprs, type Expr, type Selection } from "./expr.js";
+import {
+  aggregatePlan,
+  batches,
+  materialize,
+  transform,
+  type Plan,
+} from "./plan.js";
+import { reduce, type Reduction } from "./aggregate.js";
+
+export type JoinType =
+  "inner" | "left" | "right" | "outer" | "full" | "anti" | "semi" | "cross";
+export interface JoinOptions {
+  on?: Selection;
+  leftOn?: Selection;
+  rightOn?: Selection;
+  how?: JoinType;
+  prefix?: string;
+  suffix?: string;
+  nullEqualsNull?: boolean;
+}
+function rowKeys(expressions: Expr[]) {
+  if (expressions.some((e) => e.scope === "aggregate" || e.scope === "window"))
+    throw new Error("Expected row expressions for keys");
+  return expressions;
+}
+export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
+  const { on, leftOn, rightOn, how = "inner", prefix, suffix } = options;
+  if (
+    ![
+      "inner",
+      "left",
+      "right",
+      "outer",
+      "full",
+      "anti",
+      "semi",
+      "cross",
+    ].includes(how)
+  )
+    throw new Error(`Unknown join type: ${how}`);
+  if (on != null && (leftOn != null || rightOn != null))
+    throw new Error("Specify on or leftOn and rightOn");
+  const lk = rowKeys(exprs([on ?? leftOn ?? []])),
+    rk = rowKeys(exprs([on ?? rightOn ?? []]));
+  if (lk.length !== rk.length || (how === "cross") !== (lk.length === 0))
+    throw new Error(
+      "Equijoins require matching key counts. Cross joins take no keys.",
+    );
+  const leftOnly = how === "semi" || how === "anti",
+    keepRight = how === "right" || how === "outer" || how === "full";
+  const same = new Set(
+    lk.filter((e, i) => e.name === rk[i].name).map((e) => e.name),
+  );
+  function getKey(values: unknown[][], i: number) {
+    const parts = values.map((v) => v[i]);
+    return !options.nullEqualsNull && parts.some((v) => v == null)
+      ? null
+      : key(parts);
+  }
+  return {
+    label: `Join ${how} [${lk.map((e) => e.name).join(", ")}]`,
+    parents: [left, right],
+    async *run(ctx) {
+      const input = { ...ctx, projection: undefined };
+      const r = await materialize(right, input),
+        rv = await r.vectors(rk);
+      const index = new Map<string, number[]>(),
+        matched = new Set<number>();
+      for (let i = 0; i < r.rows.length; i++) {
+        const k = getKey(rv, i);
+        if (k == null) continue;
+        if (!index.has(k)) index.set(k, []);
+        index.get(k)!.push(i);
+      }
+      let leftNames: string[] = [],
+        mapping: [string, string][] = [],
+        names: string[] = [];
+      let buffer: Row[] = [],
+        sent = false;
+      function combine(a: Row | undefined, b: Row | undefined) {
+        if (leftOnly) return a!;
+        const l =
+          a ??
+          Object.fromEntries(
+            leftNames.map((n) => [n, b && same.has(n) ? valueAt(b, n) : null]),
+          );
+        return {
+          ...l,
+          ...Object.fromEntries(
+            mapping.map(([src, dest]) => [dest, b ? valueAt(b, src) : null]),
+          ),
+        };
+      }
+      for await (const batch of left.run(input)) {
+        leftNames = batch.names;
+        mapping = leftOnly
+          ? []
+          : r.names
+              .filter((n) => !same.has(n) || !leftNames.includes(n))
+              .map((n) => {
+                const renamed =
+                  prefix != null || suffix != null
+                    ? `${prefix ?? ""}${n}${suffix ?? ""}`
+                    : "right." + n;
+                return [n, leftNames.includes(n) ? renamed : n];
+              });
+        names = unique([...leftNames, ...mapping.map(([, dest]) => dest)]);
+        const lv = await batch.vectors(lk);
+        for (let i = 0; i < batch.rows.length; i++) {
+          const k = getKey(lv, i),
+            hits = k == null ? undefined : index.get(k);
+          if (leftOnly) {
+            if ((how === "semi") === Boolean(hits)) buffer.push(batch.rows[i]);
+          } else if (hits) {
+            for (const j of hits) {
+              if (keepRight) matched.add(j);
+              buffer.push(combine(batch.rows[i], r.rows[j]));
+              if (buffer.length >= ctx.batchSize) {
+                yield new Batch(names, buffer, ctx);
+                buffer = [];
+                sent = true;
+              }
+            }
+          } else if (how === "left" || how === "outer" || how === "full")
+            buffer.push(combine(batch.rows[i], undefined));
+          if (buffer.length >= ctx.batchSize) {
+            yield new Batch(names, buffer, ctx);
+            buffer = [];
+            sent = true;
+          }
+        }
+      }
+      if (keepRight)
+        for (let j = 0; j < r.rows.length; j++) {
+          if (!matched.has(j)) buffer.push(combine(undefined, r.rows[j]));
+          if (buffer.length >= ctx.batchSize) {
+            yield new Batch(names, buffer, ctx);
+            buffer = [];
+            sent = true;
+          }
+        }
+      if (buffer.length || !sent) yield new Batch(names, buffer, ctx);
+    },
+  };
+}
+export async function partition(b: Batch, keys: Expr[]) {
+  const columns = await b.vectors(rowKeys(keys));
+  const groups = new Map<string, { fields: Row; indices: number[] }>();
+  for (let i = 0; i < b.rows.length; i++) {
+    const values = columns.map((c) => c[i]),
+      k = key(values);
+    if (!groups.has(k))
+      groups.set(k, {
+        fields: Object.fromEntries(keys.map((e, j) => [e.name, values[j]])),
+        indices: [],
+      });
+    groups.get(k)!.indices.push(i);
+  }
+  return groups.values();
+}
+export function groupPlan(plan: Plan, keys: Expr[], aggs: Expr[]): Plan {
+  if (!keys.length) throw new Error("Expected group keys");
+  if (aggs.some((e) => e.scope !== "aggregate"))
+    throw new Error("Expected aggregate expressions");
+  rowKeys(keys);
+  if (aggs.every((e) => e.reducer)) return aggregatePlan(plan, keys, aggs);
+  const names = unique([...keys, ...aggs].map((e) => e.name));
+  return transform(
+    plan,
+    `GroupBy [${keys.map((e) => e.name).join(", ")}] Aggregate [${aggs.map((e) => e.name).join(", ")}]`,
+    async (b, ctx) => {
+      const rows: Row[] = [];
+      for (const { fields, indices } of await partition(b, keys)) {
+        const group = b.subset(indices);
+        const results = await Promise.all(aggs.map((a) => group.eval(a)));
+        rows.push({
+          ...fields,
+          ...Object.fromEntries(aggs.map((a, i) => [a.name, results[i][0]])),
+        });
+      }
+      return new Batch(names, rows, ctx);
+    },
+    { global: true },
+  );
+}
+
+export interface ExplodeOptions {
+  indexColumn?: string;
+  ignoreEmptyAndNull?: boolean;
+}
+export function explodePlan(
+  parent: Plan,
+  names: string[],
+  options: ExplodeOptions,
+): Plan {
+  if (!names.length) throw new Error("Expected a list column");
+  unique(names);
+  const { indexColumn, ignoreEmptyAndNull } = options;
+  return {
+    label: `Explode [${names.join(", ")}]`,
+    parents: [parent],
+    async *run(ctx) {
+      for await (const batch of parent.run({ ...ctx, projection: undefined })) {
+        requireColumns(batch.names, names);
+        const output = unique([
+          ...batch.names,
+          ...(indexColumn ? [indexColumn] : []),
+        ]);
+        function* rows() {
+          for (const row of batch.rows) {
+            const lists = names.map((n) =>
+              row[n] == null ? [] : listValue(row[n]),
+            );
+            const n = lists[0].length;
+            if (lists.some((v) => v.length !== n))
+              throw new Error("Exploded columns must have matching lengths");
+            for (let i = 0; i < (n || Number(!ignoreEmptyAndNull)); i++) {
+              const fields = Object.fromEntries(
+                names.map((name, j) => [name, lists[j][i] ?? null]),
+              );
+              yield {
+                ...row,
+                ...fields,
+                ...(indexColumn ? { [indexColumn]: n ? i : null } : {}),
+              };
+            }
+          }
+        }
+        yield* batches(rows(), ctx, output);
+      }
+    },
+  };
+}
+export function pivotPlan(
+  plan: Plan,
+  keys: Expr[],
+  column: string,
+  value: string,
+  op: Reduction,
+  labels?: string[],
+): Plan {
+  return transform(
+    plan,
+    `Pivot ${column}`,
+    async (b, ctx) => {
+      requireColumns(b.names, [column, value]);
+      const wanted = labels ?? [
+        ...new Set(b.rows.map((r) => String(r[column]))),
+      ];
+      const names = unique([...keys.map((k) => k.name), ...wanted]);
+      const rows: Row[] = [];
+      for (const { fields, indices } of await partition(b, keys)) {
+        const values = new Map<string, unknown[]>();
+        for (const i of indices) {
+          const label = String(b.rows[i][column]);
+          if (!values.has(label)) values.set(label, []);
+          values.get(label)!.push(b.rows[i][value]);
+        }
+        rows.push({
+          ...fields,
+          ...Object.fromEntries(
+            wanted.map((n) => [
+              n,
+              values.has(n) ? reduce(values.get(n)!, op) : null,
+            ]),
+          ),
+        });
+      }
+      return new Batch(names, rows, ctx);
+    },
+    { global: true },
+  );
+}
+export type SetOp =
+  | "concat"
+  | "union"
+  | "unionAll"
+  | "intersect"
+  | "intersectAll"
+  | "except"
+  | "exceptAll";
+export function setPlan(a: Plan, b: Plan, op: SetOp, byName = false): Plan {
+  // With matching schemas a preview can stop before the second source opens.
+  if (
+    (op === "concat" || op === "unionAll") &&
+    a.names &&
+    b.names &&
+    key(a.names) === key(b.names)
+  ) {
+    return {
+      label: op,
+      parents: [a, b],
+      names: a.names,
+      async *run(ctx) {
+        const input = { ...ctx, projection: undefined };
+        yield* a.run(input);
+        yield* b.run(input);
+      },
+    };
+  }
+  return {
+    label: op,
+    parents: [a, b],
+    async *run(ctx) {
+      const input = { ...ctx, projection: undefined };
+      const left = await materialize(a, input),
+        right = await materialize(b, input);
+      const names = byName
+        ? [...new Set([...left.names, ...right.names])]
+        : left.names;
+      if (!byName && key(left.names) !== key(right.names))
+        throw new Error("Expected identical column names and order");
+      const l = left.rows.map((r) => project(r, names)),
+        r = right.rows.map((r) => project(r, names));
+      if (op === "concat" || op === "unionAll") {
+        yield* batches([...l, ...r], ctx, names);
+        return;
+      }
+      const seen = new Set<string>(),
+        counts = new Map<string, number>();
+      if (op !== "union")
+        for (const row of r) {
+          const k = key(row);
+          counts.set(k, (counts.get(k) ?? 0) + 1);
+        }
+      const all = op.endsWith("All");
+      const rows = (op === "union" ? [...l, ...r] : l).filter((row) => {
+        const k = key(row);
+        if (!all) {
+          if (seen.has(k)) return false;
+          seen.add(k);
+        }
+        if (op === "union") return true;
+        const n = counts.get(k) ?? 0;
+        if (n > 0) counts.set(k, n - 1);
+        return op.startsWith("intersect") ? n > 0 : n === 0;
+      });
+      yield* batches(rows, ctx, names);
+    },
+  };
+}
+
+export function samplePlan(plan: Plan, fraction: number, seed: number) {
+  if (!(fraction >= 0 && fraction <= 1))
+    throw new RangeError("Fraction must be in [0, 1]");
+  integer(seed, "seed");
+  return {
+    label: `Sample ${fraction}`,
+    parents: [plan],
+    async *run(ctx) {
+      let state = seed >>> 0;
+      for await (const b of plan.run(ctx)) {
+        const rows = b.rows.filter(() => {
+          state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+          return state / 2 ** 32 < fraction;
+        });
+        yield new Batch(b.names, rows, ctx);
+      }
+    },
+  } satisfies Plan;
+}
+
+export interface AsOfOptions {
+  on?: string;
+  leftOn?: string;
+  rightOn?: string;
+  by?: string | readonly string[];
+  leftBy?: string | readonly string[];
+  rightBy?: string | readonly string[];
+  strategy?: "backward" | "forward" | "nearest";
+  tolerance?: number;
+  prefix?: string;
+  suffix?: string;
+}
+function timeValue(value: unknown) {
+  if (value == null) return null;
+  const n = value instanceof Date ? value.getTime() : value;
+  if (typeof n !== "number" || !Number.isFinite(n))
+    throw new TypeError("As-of keys must be finite numbers or dates");
+  return n;
+}
+interface TimedRow {
+  time: number;
+  row: Row;
+}
+function lookup(
+  rows: TimedRow[],
+  time: number,
+  strategy: AsOfOptions["strategy"],
+) {
+  let lo = 0,
+    hi = rows.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (rows[mid].time < time) lo = mid + 1;
+    else hi = mid;
+  }
+  const next = rows[lo],
+    prev = rows[lo - 1];
+  if (next?.time === time || strategy === "forward") return next;
+  if (
+    strategy === "nearest" &&
+    next &&
+    (!prev || next.time - time <= time - prev.time)
+  )
+    return next;
+  return prev;
+}
+export function asOfPlan(left: Plan, right: Plan, options: AsOfOptions): Plan {
+  const {
+    on,
+    by,
+    strategy = "backward",
+    prefix,
+    suffix,
+    tolerance = Infinity,
+  } = options;
+  if (
+    (on && (options.leftOn || options.rightOn)) ||
+    (by && (options.leftBy || options.rightBy))
+  )
+    throw new Error("Choose shared or side-specific as-of keys");
+  const lx = on ?? options.leftOn,
+    rx = on ?? options.rightOn;
+  const array = (v?: string | readonly string[]) =>
+    typeof v === "string" ? [v] : [...(v ?? [])];
+  const lg = array(by ?? options.leftBy),
+    rg = array(by ?? options.rightBy);
+  if (!lx || !rx || lg.length !== rg.length)
+    throw new Error("As-of joins need time keys and matching group keys");
+  if (
+    !(tolerance >= 0) ||
+    !["backward", "forward", "nearest"].includes(strategy)
+  )
+    throw new Error("Invalid as-of strategy or tolerance");
+  function group(row: Row, keys: string[]) {
+    const values = keys.map((k) => row[k]);
+    return values.some((v) => v == null) ? null : key(values);
+  }
+  return {
+    label: `AsOf ${strategy} [${lx}, ${rx}]`,
+    parents: [left, right],
+    async *run(ctx) {
+      const input = { ...ctx, projection: undefined };
+      const index = new Map<string, TimedRow[]>();
+      let rightNames: string[] = [];
+      const shared = new Set(
+        [rx, ...rg].filter((v, i) => v === [lx, ...lg][i]),
+      );
+      for await (const b of right.run(input)) {
+        requireColumns(b.names, [rx, ...rg]);
+        rightNames = b.names.filter((n) => !shared.has(n));
+        for (const row of b.rows) {
+          const k = group(row, rg),
+            time = timeValue(row[rx]);
+          if (k == null || time == null) continue;
+          if (!index.has(k)) index.set(k, []);
+          index.get(k)!.push({ time, row });
+        }
+      }
+      for (const [k, items] of index) {
+        items.sort((a, b) => a.time - b.time);
+        index.set(
+          k,
+          items.filter((r, i) => !i || items[i - 1].time !== r.time),
+        );
+      }
+      for await (const b of left.run(input)) {
+        requireColumns(b.names, [lx, ...lg]);
+        const output = rightNames.map((n) =>
+          !b.names.includes(n)
+            ? n
+            : prefix != null || suffix != null
+              ? (prefix ?? "") + n + (suffix ?? "")
+              : "right." + n,
+        );
+        const names = unique([...b.names, ...output]);
+        const rows = b.rows.map((row) => {
+          const k = group(row, lg),
+            time = timeValue(row[lx]);
+          const found =
+            k == null || time == null
+              ? undefined
+              : lookup(index.get(k) ?? [], time, strategy);
+          const match =
+            found && time != null && Math.abs(found.time - time) <= tolerance
+              ? found.row
+              : undefined;
+          return {
+            ...row,
+            ...Object.fromEntries(
+              output.map((n, i) => [n, match?.[rightNames[i]] ?? null]),
+            ),
+          };
+        });
+        yield new Batch(names, rows, ctx);
+      }
+    },
+  };
+}

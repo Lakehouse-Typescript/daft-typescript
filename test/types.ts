@@ -1,0 +1,89 @@
+import {
+  type Row,
+  type Expr,
+  type ImageValue,
+  type MediaCodec,
+  type ParquetSourceFactory,
+  type ImageCodec,
+  type DataFrame,
+  col,
+  fromColumns,
+  fromRows,
+  decodeImage,
+  decodeAudio,
+  embedImage,
+  embedText,
+  udf,
+  batchUdf,
+  sql,
+  readParquet,
+  rowNumber,
+} from "daft-typescript";
+
+import type { Tensor } from "pytorch-typescript";
+const items = fromColumns({ name: ["a", "b"], count: new Int32Array([1, 2]) });
+const n: Expr<number> = col<number>("count").map((x) => x + 1);
+const size = udf((s: string, k: number) => s.length * k);
+const trim = batchUdf((v: string[]) => v.map((s) => s.trim()));
+const sorted: DataFrame = items
+  .withColumns({
+    size: size(col<string>("name"), n),
+    text: trim(col<string>("name")),
+    rank: rowNumber().over({ orderBy: "count" }),
+  })
+  .sort(["size", "text"], { desc: [true, false] });
+const rows: Promise<Row[]> = sorted.collect();
+const e: Expr<Float32Array> = embedText("text", (values) =>
+  values.map((s) => [s.length, 1]),
+);
+const feat: Expr<Tensor> = decodeImage("data").image.toTensor({
+  layout: "CHW",
+});
+const query = sql("select * from t", { t: readParquet("data.parquet") });
+const parts: ParquetSourceFactory = async function* ({ signal }) {
+  signal?.throwIfAborted();
+  yield "first.parquet";
+  yield {
+    size: 128,
+    readRange: (offset, length) => new Uint8Array(length).fill(offset),
+  };
+};
+const partitions: DataFrame = readParquet(parts);
+// @ts-expect-error Listing factories yield file sources, not individual rows.
+readParquet(async function* () {
+  yield { id: 1 };
+});
+export { n, rows, e, feat, query, partitions };
+export function media(codec: MediaCodec, images: ImageCodec) {
+  const decoded: Expr<ImageValue> = decodeImage("bytes", { codec: images });
+  return fromRows([{ bytes: new Uint8Array() }]).select(
+    embedImage(decoded, (inputs) =>
+      inputs.map((i) => [i.width, i.height]),
+    ).alias("dims"),
+    decodeAudio("bytes", { codec }).audio.metadata().alias("audio"),
+  );
+}
+
+interface Entry {
+  id: number;
+  label?: string;
+}
+const entries: Entry[] = [{ id: 1, label: "A" }, { id: 2 }];
+const typed = fromRows(entries);
+const ids: Promise<{ id: number }[]> = typed
+  .filter(typed.col("id").gt(0))
+  .select("id")
+  .limit(1)
+  .collect();
+const names: Promise<(string | null)[]> = typed
+  .toColumns()
+  .then((c) => c.label);
+const transformed: Promise<{ count: number; upper: string | null }[]> = items
+  .withColumn(
+    "upper",
+    items.col("name").map((s) => s.toUpperCase()),
+  )
+  .sort("name")
+  .select("count", "upper")
+  .collect();
+export { ids, names, transformed };
