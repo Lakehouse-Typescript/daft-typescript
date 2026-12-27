@@ -2,6 +2,14 @@
   "name": "daft-typescript",
   "version": "0.1.0",
   "description": "Build lazy multimodal DataFrame pipelines for images, text, audio, video and embeddings in TypeScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/daft-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/daft-typescript",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/daft-typescript/issues"
+  },
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
