@@ -268,9 +268,11 @@ test("SQL functions, arithmetic, unions and safe rejection of unsupported syntax
     [{ v: 7, m: 2, d: 7 }],
   );
   assert.throws(() => sql("select made_up(x) from s", { s }), /Unsupported/);
-  assert.throws(
-    () => sql("select count(*) from s group by k having count(*) > 0", { s }),
-    /supported SELECT/,
+  assert.deepEqual(
+    await sql("select count(*) from s group by k having count(*) > 1", {
+      s,
+    }).collect(),
+    [{ count: 2 }],
   );
   assert.throws(() => sqlExpr("x from s"), /one SQL expression/);
 });

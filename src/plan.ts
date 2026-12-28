@@ -116,6 +116,44 @@ export function transform(
     },
   };
 }
+export function resolveColumns(
+  parent: Plan,
+  label: string,
+  build: (input: Plan, names: string[]) => Plan,
+): Plan {
+  if (parent.names) return build(parent, parent.names);
+  return {
+    label,
+    parents: [parent],
+    async *run(ctx) {
+      // Discover the schema in the same pass even when the source is a one-shot stream.
+      const input = parent
+        .run({ ...ctx, projection: undefined })
+        [Symbol.asyncIterator]();
+      try {
+        const first = await input.next();
+        if (first.done) return;
+        const batch = first.value;
+        const replay: Plan = {
+          label: "Input",
+          names: batch.names,
+          parents: [],
+          async *run() {
+            yield batch;
+            while (true) {
+              const next = await input.next();
+              if (next.done) return;
+              yield next.value;
+            }
+          },
+        };
+        yield* build(replay, batch.names).run(ctx);
+      } finally {
+        await input.return?.();
+      }
+    },
+  };
+}
 export function selectPlan(
   plan: Plan,
   expressions: Expr[],

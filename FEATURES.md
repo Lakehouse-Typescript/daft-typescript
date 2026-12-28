@@ -146,4 +146,19 @@ Images default to 16,777,216 pixels, audio to 32 million interleaved samples, an
 
 ## SQL
 
-`sql(text, tables)` accepts SELECT statements over explicitly registered tables. Supported constructs include unqualified fields, aliases, arithmetic, comparisons, boolean logic, null checks, BETWEEN, CASE, common scalar and aggregate functions, JOIN USING, CROSS JOIN, WHERE, GROUP BY columns, DISTINCT, projection-based ORDER BY, LIMIT, OFFSET, UNION and UNION ALL. Use `sqlExpr` for an individual expression. The parser builds a syntax tree and the planner resolves each operation to DataFrame expressions.
+`sql(text, tables)` accepts SELECT statements over explicitly registered tables. Supported constructs include unqualified fields, aliases, arithmetic, comparisons, boolean logic, null checks, BETWEEN, CASE, common scalar and aggregate functions, JOIN USING, CROSS JOIN, WHERE, GROUP BY columns, HAVING, DISTINCT, ORDER BY, LIMIT, OFFSET, UNION and UNION ALL. Use `sqlExpr` for an individual expression. The parser builds a syntax tree and the planner resolves each operation to DataFrame expressions.
+
+Rank groups by an output name, a one-based column position or an aggregate expression. Use `HAVING` after `GROUP BY` to keep groups that meet a threshold. Here each store needs at least two sales, and the result shows the three highest totals.
+
+```sql
+SELECT store, SUM(amount) AS revenue
+FROM sales
+GROUP BY store
+HAVING COUNT(*) >= 2
+ORDER BY revenue DESC NULLS LAST, store
+LIMIT 3
+```
+
+For this query, `ORDER BY 2` and `ORDER BY SUM(amount)` select the same sort key as `ORDER BY revenue`. Positions follow the output column order after expanding `*`. Aggregates used only for filtering or sorting stay out of the result.
+
+`ORDER BY` uses the selected column names, including defaults such as `count` for `COUNT(*)` and `amount` for `SUM(amount)`. When an output name also names a grouping column, `ORDER BY` uses the output and `HAVING` uses the grouping column. Aggregate arguments always refer to input columns.

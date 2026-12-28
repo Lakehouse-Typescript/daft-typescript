@@ -35,6 +35,7 @@ import {
   explain,
   materialize,
   scan,
+  resolveColumns,
   selectPlan,
   slicePlan,
   transform,
@@ -616,37 +617,11 @@ function columnReduction(
   if (columns.length) return new DataFrame(build(parent, columns));
   const all = (names: string[]) =>
     names.filter((n) => !keys.some((k) => k.name === n)).map((n) => col(n));
-  if (parent.names) return new DataFrame(build(parent, all(parent.names)));
-  return new DataFrame({
-    label: op + " [all values]",
-    parents: [parent],
-    async *run(ctx) {
-      // Discover the schema in the same pass even when the source is a one-shot stream.
-      const input = parent
-        .run({ ...ctx, projection: undefined })
-        [Symbol.asyncIterator]();
-      try {
-        const first = await input.next();
-        if (first.done) return;
-        const batch = first.value;
-        const replay: Plan = {
-          label: "Input",
-          parents: [],
-          async *run() {
-            yield batch;
-            while (true) {
-              const next = await input.next();
-              if (next.done) return;
-              yield next.value;
-            }
-          },
-        };
-        yield* build(replay, all(batch.names)).run(ctx);
-      } finally {
-        await input.return?.();
-      }
-    },
-  });
+  return new DataFrame(
+    resolveColumns(parent, op + " [all values]", (input, names) =>
+      build(input, all(names)),
+    ),
+  );
 }
 export class GroupedDataFrame {
   constructor(
