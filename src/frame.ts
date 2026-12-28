@@ -38,6 +38,7 @@ import {
   resolveColumns,
   selectPlan,
   slicePlan,
+  split,
   transform,
   type Plan,
   type Source,
@@ -60,6 +61,7 @@ import {
   setPlan,
   type ExplodeOptions,
   type JoinOptions,
+  type PivotLabel,
 } from "./relational.js";
 import {
   toArrow,
@@ -246,24 +248,33 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   distinct(...on: Selection[]) {
     const keys = exprs(on),
       parent = this.plan;
+    const global = keys.some(
+      (e) => e.scope === "window" || e.scope === "aggregate",
+    );
     return new DataFrame<T>({
       label: "Distinct",
       parents: [parent],
       names: parent.names,
       async *run(ctx) {
         const seen = new Set<string>();
-        for await (const b of parent.run({ ...ctx, projection: undefined })) {
+        const input = { ...ctx, projection: undefined };
+        const source =
+          global && !ctx.schemaOnly
+            ? [await materialize(parent, input)]
+            : parent.run(input);
+        for await (const b of source) {
+          if (ctx.schemaOnly) {
+            yield new Batch(b.names, [], ctx);
+            return;
+          }
           const vectors = await b.vectors(keys);
-          yield new Batch(
-            b.names,
-            b.rows.filter((row, i) => {
-              const k = key(keys.length ? vectors.map((v) => v[i]) : row);
-              if (seen.has(k)) return false;
-              seen.add(k);
-              return true;
-            }),
-            ctx,
-          );
+          const rows = b.rows.filter((row, i) => {
+            const k = key(keys.length ? vectors.map((v) => v[i]) : row);
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          yield* split(new Batch(b.names, rows, ctx), ctx);
         }
       },
     });
@@ -383,10 +394,10 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     column: string,
     value: string,
     op: Reduction = "sum",
-    names?: string[],
+    labels?: readonly PivotLabel[],
   ) {
     return new DataFrame(
-      pivotPlan(this.plan, expressions([groupBy]), column, value, op, names),
+      pivotPlan(this.plan, expressions([groupBy]), column, value, op, labels),
     );
   }
   mapBatches(fn: BatchMapper, options: MapOptions = {}) {

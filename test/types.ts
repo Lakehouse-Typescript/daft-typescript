@@ -4,6 +4,7 @@ import {
   type ImageValue,
   type MediaCodec,
   type ParquetSourceFactory,
+  type PivotLabel,
   type ImageCodec,
   type DataFrame,
   col,
@@ -92,3 +93,12 @@ void items.writeLance("items.lance", { mode: "append", batchSize: 32 });
 void items.writeLance("items.lance", { mode: "resume", key: "name" });
 // @ts-expect-error Replaying a source requires an identity column.
 void items.writeLance("items.lance", { mode: "resume" });
+
+const pivotLabels = [
+  { value: null, name: "missing" },
+  { value: "null", name: "literal" },
+  "other",
+] as const satisfies readonly PivotLabel[];
+void typed.pivot("id", "label", "id", "sum", pivotLabels);
+// @ts-expect-error A typed pivot value also needs an output name.
+void typed.pivot("id", "label", "id", "sum", [{ value: null }]);

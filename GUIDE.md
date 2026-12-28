@@ -42,6 +42,12 @@ const preview = range(2).concat(range(2, 1_000_000)).limit(3);
 console.log(await preview.toColumns()); // { id: [0, 1, 2] }
 ```
 
+## Read JSON identifiers
+
+`readJson` and `col("payload").str.json()` keep plain integer tokens outside JavaScript’s safe integer range as `bigint`, including nested values. The numeric keys `9007199254740992` and `9007199254740993` form separate groups. Quoted IDs stay strings. Safe integers, decimals and exponent notation use JavaScript numbers.
+
+Choose `{ largeIntegers: "string" }` for decimal text or `{ largeIntegers: "number" }` for the previous floating-point behavior. Both readers accept the same option. `writeJson` emits bigints as quoted decimal strings. For a consistent text key across exports, cast the ID column to `"string"` before joining. JSON files use UTF-8, with file and line diagnostics for malformed JSON Lines.
+
 ## Scan Parquet from object storage
 
 `readParquet` accepts file paths, globs, byte views, ArrayBuffers and objects with a numeric `size` and a `readRange(offset, length, signal?)` method. Mix them in an array to scan files in order. A range reader lets Daft request the footer and selected columns directly.
@@ -172,6 +178,20 @@ console.log(await expensive.collect());
 ```
 
 The SQL entry point builds the same lazy execution plan from a single SELECT and explicitly registered DataFrames. See the [supported SQL clauses and execution details](FEATURES.md).
+
+SQL keeps integer literals in the JavaScript safe range as `number` and larger magnitudes as `bigint`. Adding, subtracting or multiplying two safe integers promotes a wide result to `bigint`. For example, `9007199254740991 + 2` yields `9007199254740993n`. Arithmetic with a `bigint` and a safe integer uses `bigint` rules, including division toward zero. `ABS` and `ROUND` preserve `bigint` precision. Use one numeric type per input to `SUM`.
+
+SQL comparisons, `JOIN USING`, `GROUP BY`, `COUNT(DISTINCT ...)`, `SELECT DISTINCT` and `UNION` match numeric keys by exact value. For example, `42` matches `42n`, and `9007199254740992` and `9007199254740993n` remain separate. Groups and distinct rows keep the first input value and its type. DataFrame methods such as `.groupBy()` and `.distinct()` keep separate keys for `42` and `42n`.
+
+SQL `UNION ALL` combines columns by position and takes their names from the first query. Use `UNION` to keep one copy of each complete row. The operators run from left to right, and parentheses group branches. A final `ORDER BY`, `LIMIT` or `OFFSET` applies to the combined result. For example, this query returns the two largest orders across both months.
+
+```sql
+SELECT id, amount FROM january
+UNION ALL
+SELECT order_id, total FROM february
+ORDER BY amount DESC NULLS LAST, id
+LIMIT 2
+```
 
 ## Guides
 

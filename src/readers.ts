@@ -8,6 +8,7 @@ import { DataFrame, fromSource } from "./frame.js";
 import { batches } from "./plan.js";
 import { FileRef, paths, type Paths, type DownloadOptions } from "./files.js";
 import { integer, namesOf, unique, type Context, type Row } from "./core.js";
+import { jsonParser, type JsonNumberOptions } from "./json.js";
 
 export function fromGlobPath(path: Paths) {
   return fromSource(
@@ -160,12 +161,41 @@ export function readCsv(path: Paths, options: CsvOptions = {}) {
     },
   });
 }
-export interface JsonOptions {
+export interface JsonOptions extends JsonNumberOptions {
   format?: "lines" | "array";
   columns?: string[];
   inferRows?: number;
 }
+// Frame bytes before decoding so an invalid sequence cannot become a replacement
+// character in a key. Keep only the unfinished line across input chunks.
+async function* jsonLines(input: Readable) {
+  let pieces: Uint8Array[] = [];
+  let afterCR = false;
+  for await (const chunk of input as AsyncIterable<Uint8Array>) {
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      const byte = chunk[i];
+      if (afterCR) {
+        afterCR = false;
+        if (byte === 10) {
+          start = i + 1;
+          continue;
+        }
+      }
+      if (byte !== 10 && byte !== 13) continue;
+      const tail = chunk.subarray(start, i);
+      yield pieces.length ? Buffer.concat([...pieces, tail]) : tail;
+      pieces = [];
+      afterCR = byte === 13;
+      start = i + 1;
+    }
+    if (start < chunk.length) pieces.push(chunk.subarray(start));
+  }
+  if (pieces.length) yield Buffer.concat(pieces);
+}
+
 export function readJson(path: Paths, options: JsonOptions = {}) {
+  const parseJson = jsonParser(options);
   if (options.format === "array")
     return new DataFrame({
       label: "JSON array scan",
@@ -173,11 +203,14 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
       async *run(ctx) {
         const rows: Row[] = [];
         for await (const name of paths(path)) {
-          const data = JSON.parse(
-            new TextDecoder().decode(
-              await new FileRef(name).read({ signal: ctx.signal }),
-            ),
-          );
+          const bytes = await new FileRef(name).read({ signal: ctx.signal });
+          let text: string;
+          try {
+            text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+          } catch (cause) {
+            throw new SyntaxError(`Invalid UTF-8 in ${name}`, { cause });
+          }
+          const data = parseJson(text);
           if (!Array.isArray(data)) throw new Error("Expected a JSON array");
           for (const item of data) rows.push(item);
         }
@@ -187,16 +220,26 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
   async function* lines(ctx: Context) {
     for await (const name of paths(path)) {
       const input = source(name, ctx.signal);
+      const decoder = new TextDecoder("utf-8", {
+        fatal: true,
+        ignoreBOM: true,
+      });
       let i = 0;
       try {
-        for await (const line of createInterface({
-          input,
-          crlfDelay: Infinity,
-        })) {
+        for await (const bytes of jsonLines(input)) {
           i++;
+          let line: string;
+          try {
+            line = decoder.decode(bytes);
+          } catch (cause) {
+            throw new SyntaxError(`Invalid UTF-8 in ${name} at line ${i}`, {
+              cause,
+            });
+          }
+          if (i === 1 && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
           if (!line.trim()) continue;
           try {
-            yield JSON.parse(line) as Row;
+            yield parseJson(line) as Row;
           } catch (error) {
             throw new SyntaxError(`Invalid JSON in ${name} at line ${i}`, {
               cause: error,

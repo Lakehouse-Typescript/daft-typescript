@@ -54,6 +54,8 @@ console.log(await history.collect());
 
 Window bounds are inclusive offsets from the current row. A null bound extends to the corresponding partition edge. The default frame covers the whole partition. `rank`, `denseRank` and `lead` also accept `.over(w)`. Output rows keep their original order.
 
+`distinct` and `dropDuplicates` keep the first input row for each key. For example, `readings.distinct("meter", lag("value").over(w))` keeps the first reading for each meter and previous value. Window and aggregate keys use the full input across batch boundaries. Ordinary column keys stream one batch at a time.
+
 | Combination                                        | Semantics                                                                                                                                                                                                                                         |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `join(right, { on, how })`                         | Inner, left, right, outer, semi, anti and cross joins. Use `leftOn` and `rightOn` for different key names. Shared keys coalesce. Conflicting right fields use `right.` or a supplied prefix or suffix. `nullEqualsNull` opts into matching nulls. |
@@ -63,13 +65,27 @@ Window bounds are inclusive offsets from the current row. A null bound extends t
 | `explode`                                          | Expand one list or several equally sized lists. Empty and null lists yield a null row by default. Options include `indexColumn` and `ignoreEmptyAndNull`.                                                                                         |
 | `pivot`, `unpivot`                                 | Aggregate values into named fields or turn fields into variable and value columns.                                                                                                                                                                |
 
+### Pivot values into columns
+
+`pivot` uses the same keys as `groupBy`. For example, a missing channel and the text `"null"` each get their own total. Use aliases for stable report columns.
+
+```ts
+const totals = orders.pivot("shop", "channel", "cents", "sum", [
+  { value: null, name: "missing" },
+  { value: "null", name: "literal" },
+  "web",
+]);
+```
+
+A string such as `"web"` selects a value by its unique text label. Use `{ value, name }` when several values share that label. Each group gets `null` for an absent value. Omit the last argument to discover columns in input order. Generated names reserve group fields and existing labels, adding `_1`, `_2` and so on for collisions. An empty label uses `empty`.
+
 ## Execution and memory
 
 The execution defaults are 256 rows per batch and eight concurrent callbacks per scalar expression. Pass `{ batchSize, concurrency, signal }` to `collect`, `intoBatches` or `iterRows`. An AbortSignal reaches sources, downloads, user functions and Ray task cancellation.
 
 - Row projections, filters, limits and explosions consume batches. Column selection can prune unused work and push projected fields into Arrow, Parquet and Lance scans.
 - Direct sums, counts, means, extrema, products, variance and standard deviation keep running state per group. Exact distinct sets, median and list collection retain their values. Custom aggregate callbacks receive a materialized group.
-- Hash and as-of joins index the right input. `sort(...).limit(k)` uses a bounded heap for row keys. Full sorting, windows, set combinations, pivot, schema inspection, Arrow conversion and inferred Parquet writes materialize their inputs.
+- Hash and as-of joins index the right input. `sort(...).limit(k)` uses a bounded heap for row keys. Pivots scan once and keep a reducer for each observed group and selected value. Full sorting, windows, set combinations, schema inspection, Arrow conversion and inferred Parquet writes materialize their inputs.
 - `map` supports asynchronous one-to-one transformations. Expression `mapBatches` returns one result per eligible value. DataFrame `mapBatches` accepts a different output row count. Set `columns` for an explicit output schema. `udf` and `batchUdf` turn reusable functions into expression builders.
 - Expressions skip null inputs by default. Set `skipNulls: false` to pass them to a callback. `onError: "null"` isolates row failures for scalar calls and batch failures for batch calls.
 - `rayBatches(runtime, task)` sends batches to a registered Ray TypeScript worker module. The calling application owns the runtime. See [the worker example](examples/ray.mjs).
@@ -82,7 +98,7 @@ Local readers accept individual paths, ordered path lists and globs. `file:` URL
 | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Files   | `fromGlobPath` lists names, sizes and kinds. `readFiles` produces path and deferred file columns. `readBlobFiles` loads bytes. `readText` returns lines or whole files.                                                                                                                                      |
 | CSV     | `readCsv` handles quoting, multiline values, headers, custom delimiters, null markers and optional scalar inference. `writeCsv` writes batches with an optional header.                                                                                                                                      |
-| JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for an array document. JSON Lines infers fields from the first 100 rows. Supply `inferRows` or `columns` to control schema discovery. JSON output represents bigints as strings and byte arrays as base64.                           |
+| JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for arrays. JSON Lines infers fields from 100 rows by default. Supply `inferRows` or `columns` to control discovery. [Large integers](GUIDE.md#read-json-identifiers) read as bigints and write as strings. Bytes use base64.        |
 | Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. Timestamp values use integer ticks. Dates written through inference use UTC milliseconds.                                                                                                                |
 | Parquet | `readParquet` accepts byte ranges, paths and lazy file listings with projection, filters and read limits. Timestamps retain ticks by default. Use `timestamps: "date"` for top-level Date values at millisecond resolution. `writeParquet` infers nested schemas or streams rows against an explicit schema. |
 | Lance   | `writeLance` creates, appends or resumes a local dataset. Float32Array embeddings become fixed-size lists. Use `embeddings: { vec: 3 }` for ordinary number arrays. `readLance` scans fields or runs nearest-neighbor search by L2, cosine or dot product.                                                   |

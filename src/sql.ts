@@ -1,14 +1,86 @@
 import {
   parse,
   astVisitor,
+  locationOf,
   type Expr as SqlNode,
   type ExprCall,
   type SelectStatement,
   type SelectFromStatement,
+  type SelectFromUnion,
+  type Statement,
 } from "pgsql-ast-parser";
-import { Expr, col, lit, coalesce, countRows, refs, when } from "./expr.js";
-import { resolveColumns } from "./plan.js";
+import {
+  Expr,
+  arithmetic,
+  col,
+  lit,
+  coalesce,
+  countRows,
+  refs,
+  when,
+} from "./expr.js";
+import { aggregatePlan, resolveColumns, selectPlan } from "./plan.js";
 import { DataFrame, fromRows } from "./frame.js";
+import { equal, numberValue } from "./core.js";
+
+// The parser converts integer tokens to Number. Keep their original digits on
+// the parsed node so aggregate identity and literal evaluation agree.
+function parseSql(text: string, trackLocations = false) {
+  const wide = /\d{16}/.test(text);
+  const statements = parse(text, { locationTracking: trackLocations || wide });
+  if (wide && statements.length === 1) {
+    astVisitor(() => ({
+      constant(node) {
+        if (node.type !== "integer" || Number.isSafeInteger(node.value)) return;
+        const { start, end } = locationOf(node);
+        Object.assign(node, { digits: text.slice(start, end) });
+      },
+    })).statement(statements[0]);
+  }
+  return statements;
+}
+
+function sqlEqual(a: unknown, b: unknown): boolean {
+  // Mixed relational comparisons use the exact value represented by each
+  // operand, including integral doubles beyond Number.MAX_SAFE_INTEGER.
+  if (
+    (typeof a === "bigint" && typeof b === "number") ||
+    (typeof b === "bigint" && typeof a === "number")
+  )
+    return a <= b && a >= b;
+  return equal(a, b);
+}
+
+// Use the number key only when it represents this exact integer. Adjacent
+// bigints can otherwise round to the same double beyond the safe range.
+function sqlKey(value: unknown) {
+  if (typeof value !== "bigint") return value;
+  const numeric = Number(value);
+  return sqlEqual(value, numeric) ? numeric : value;
+}
+
+function sqlArithmetic(
+  a: unknown,
+  b: unknown,
+  op: "+" | "-" | "*" | "/" | "%",
+) {
+  if (typeof a === "bigint" && typeof b === "number" && Number.isSafeInteger(b))
+    return arithmetic(a, BigInt(b), op);
+  if (typeof b === "bigint" && typeof a === "number" && Number.isSafeInteger(a))
+    return arithmetic(BigInt(a), b, op);
+  const result = arithmetic(a, b, op);
+  // Recompute overflow from the original operands, before rounding loses a bit.
+  if (
+    (op === "+" || op === "-" || op === "*") &&
+    !Number.isSafeInteger(result) &&
+    typeof a === "number" &&
+    typeof b === "number" &&
+    Number.isSafeInteger(a) &&
+    Number.isSafeInteger(b)
+  )
+    return arithmetic(BigInt(a), BigInt(b), op);
+  return result;
+}
 
 interface Bindings {
   aggregate: (node: ExprCall, value: Expr) => Expr;
@@ -19,7 +91,11 @@ const reductions = new Map<string, (x: Expr, distinct: boolean) => Expr>([
   [
     "count",
     (x, distinct) =>
-      distinct ? x.countDistinct() : x.name === "*" ? countRows() : x.count(),
+      distinct
+        ? x.apply(sqlKey).countDistinct()
+        : x.name === "*"
+          ? countRows()
+          : x.count(),
   ],
   ["sum", (x) => x.sum()],
   ["max", (x) => x.max()],
@@ -67,9 +143,17 @@ function call(node: ExprCall, bindings?: Bindings): Expr {
     case "trim":
       return x.str.strip();
     case "abs":
-      return x.abs();
+      return x.apply((v) => {
+        if (typeof v === "bigint") return v < 0n ? -v : v;
+        return Math.abs(numberValue(v));
+      });
     case "round":
-      return x.round();
+      return x.apply((v) => {
+        if (typeof v === "bigint") return v;
+        const n = numberValue(v);
+        const rounded = Math.sign(n) * Math.round(Math.abs(n));
+        return rounded === 0 ? 0 : rounded;
+      });
     case "sqrt":
       return x.sqrt();
     case "image_width":
@@ -89,6 +173,10 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
     case "null":
       return lit(null);
     case "integer":
+      if (Number.isSafeInteger(node.value)) return lit(node.value);
+      if ("digits" in node && typeof node.digits === "string")
+        return lit(BigInt(node.digits));
+      throw new RangeError("Expected the exact SQL integer token");
     case "numeric":
     case "string":
     case "boolean":
@@ -105,7 +193,7 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
         case "IS NOT NULL":
           return x.notNull();
         case "-":
-          return x.mul(-1);
+          return x.apply((v) => (typeof v === "bigint" ? -v : -numberValue(v)));
         case "+":
           return x;
         case "IS TRUE":
@@ -122,22 +210,20 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
     case "binary": {
       const x = compile(node.left),
         y = compile(node.right);
-      switch (node.op) {
-        case "+":
+      const op = node.op;
+      switch (op) {
         case "||":
           return x.add(y);
+        case "+":
         case "-":
-          return x.sub(y);
         case "*":
-          return x.mul(y);
         case "/":
-          return x.div(y);
         case "%":
-          return x.mod(y);
+          return x.zip(y, (a, b) => sqlArithmetic(a, b, op));
         case "=":
-          return x.eq(y);
+          return x.zip(y, sqlEqual);
         case "!=":
-          return x.ne(y);
+          return x.zip(y, sqlEqual).not();
         case ">":
           return x.gt(y);
         case "<":
@@ -164,7 +250,7 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
       let result: Expr = node.else ? compile(node.else) : lit(null);
       for (const w of [...node.whens].reverse()) {
         const condition = node.value
-          ? compile(node.value).eq(compile(w.when))
+          ? compile(node.value).zip(compile(w.when), sqlEqual)
           : compile(w.when);
         result = when(condition.fillNull(false), compile(w.value)).otherwise(
           result,
@@ -180,15 +266,169 @@ function numberLiteral(node: SqlNode) {
     throw new Error("Expected an integer literal for LIMIT or OFFSET");
   return node.value;
 }
+
+// SQL pairs outputs by position. Keep the DataFrame methods' name checks
+// and let a short preview stop before opening the next source.
+function union(left: DataFrame, right: DataFrame, all: boolean) {
+  return new DataFrame(
+    resolveColumns(left.plan, "SQL UNION", (input, names) => {
+      const aligned = resolveColumns(
+        right.plan,
+        "UNION columns",
+        (plan, columns) => {
+          if (columns.length !== names.length)
+            throw new Error(
+              "UNION branches must have the same number of columns",
+            );
+          if (columns.every((name, i) => name === names[i])) return plan;
+          return selectPlan(
+            plan,
+            columns.map((name, i) => col(name).alias(names[i])),
+          );
+        },
+      );
+      const combined = new DataFrame(input).unionAll(
+        new DataFrame({ ...aligned, names }),
+      );
+      return all
+        ? combined.plan
+        : combined.distinct(names.map((name) => col(name).apply(sqlKey))).plan;
+    }),
+  );
+}
+
+function isUnion(node: Statement): node is SelectFromUnion {
+  return node.type === "union" || node.type === "union all";
+}
+
+interface SqlSource {
+  text: string;
+  tails: Set<number>;
+}
+
+// A union may start with a parenthesized left operand. The group encloses
+// the entire union only when it starts before that operand.
+function grouped(part: SelectStatement, source: SqlSource) {
+  const start = locationOf(part).start;
+  return isUnion(part)
+    ? start < locationOf(part.left).start
+    : source.text[start] === "(";
+}
+
+function compound(
+  node: SelectFromUnion,
+  tables: Record<string, DataFrame>,
+  source: SqlSource,
+  outer?: SelectFromStatement,
+): DataFrame {
+  // The parser nests ungrouped unions on the right and attaches the final
+  // ORDER BY and pagination to the last SELECT. Fold each group left to right.
+  function branch(part: SelectStatement) {
+    if (
+      part.type === "select" &&
+      (part.orderBy || part.limit) &&
+      !grouped(part, source)
+    )
+      throw new Error(
+        "Parenthesize a branch with ORDER BY, LIMIT or OFFSET before UNION",
+      );
+    return query(part, tables, source);
+  }
+  let result: DataFrame | undefined;
+  while (isUnion(node.right) && !grouped(node.right, source)) {
+    result ??= branch(node.left);
+    result = union(result, branch(node.right.left), node.type === "union all");
+    node = node.right;
+  }
+  const last = node.right;
+  const tail =
+    last.type === "select" && !grouped(last, source) ? last : undefined;
+  if (tail && source.tails.has(locationOf(tail).start)) {
+    if (!grouped(node.left, source) || tail.for || tail.skip)
+      throw new SyntaxError("Syntax error in UNION ordering or pagination");
+    // A complete parenthesized union can carry its clauses outside the group.
+    if (!result) {
+      if (!isUnion(node.left) || outer)
+        throw new SyntaxError("Syntax error in UNION");
+      return compound(node.left, tables, source, tail);
+    }
+  } else {
+    result ??= branch(node.left);
+    const right = tail
+      ? { ...tail, orderBy: undefined, limit: undefined }
+      : last;
+    result = union(result, branch(right), node.type === "union all");
+  }
+  if (!tail && !outer) return result;
+  if (
+    tail &&
+    outer &&
+    ((tail.orderBy && outer.orderBy) ||
+      (tail.limit?.limit && outer.limit?.limit) ||
+      (tail.limit?.offset && outer.limit?.offset))
+  )
+    throw new SyntaxError(
+      "Syntax error: repeated UNION ordering or pagination",
+    );
+  return rankUnion(result, {
+    type: "select",
+    orderBy: outer?.orderBy ?? tail?.orderBy,
+    limit:
+      tail?.limit && outer?.limit
+        ? { ...tail.limit, ...outer.limit }
+        : (tail?.limit ?? outer?.limit),
+  });
+}
+
+function rankUnion(result: DataFrame, last: SelectFromStatement) {
+  if (!last.orderBy?.length) return rank(result, last, []);
+  return new DataFrame(
+    resolveColumns(result.plan, "UNION ordering", (plan, names) => {
+      const keys = orderKeys(
+        last,
+        names.map((name) => col(name)),
+      );
+      return rank(new DataFrame(plan), last, keys).plan;
+    }),
+  );
+}
+
+// The grammar needs a SELECT to hold the clauses after a closed group.
+// Only mark parser-reported clause boundaries. These extra SELECTs carry
+// syntax in the tree and never contribute rows or columns.
+function parseQuery(source: SqlSource) {
+  const hasUnion = /\bunion\b/i.test(source.text);
+  const prefix = "UNION ALL ",
+    carrier = prefix + "SELECT 1 ";
+  let previous = -1;
+  for (;;) {
+    try {
+      return parseSql(source.text, hasUnion);
+    } catch (error) {
+      const token = (error as { token?: { type: string; offset: number } })
+        ?.token;
+      if (
+        !hasUnion ||
+        !token ||
+        !Number.isSafeInteger(token.offset) ||
+        token.offset <= previous ||
+        !["kw_order", "kw_offset", "kw_limit", "kw_fetch"].includes(token.type)
+      )
+        throw error;
+      const at = token.offset;
+      source.tails.add(at + prefix.length);
+      source.text = source.text.slice(0, at) + carrier + source.text.slice(at);
+      previous = at + carrier.length;
+    }
+  }
+}
+
 function query(
   node: SelectStatement,
   tables: Record<string, DataFrame>,
+  source: SqlSource,
 ): DataFrame {
-  if (node.type === "union" || node.type === "union all") {
-    const a = query(node.left, tables),
-      b = query(node.right, tables);
-    return node.type === "union" ? a.union(b) : a.unionAll(b);
-  }
+  if (isUnion(node)) return compound(node, tables, source);
   if (
     node.type !== "select" ||
     node.for ||
@@ -222,7 +462,10 @@ function query(
           "FULL JOIN": "outer",
         } as const
       )[join.type];
-      frame = frame.join(next, { on: join.using.map((k) => k.name), how });
+      frame = frame.join(next, {
+        on: join.using.map((k) => col(k.name).apply(sqlKey)),
+        how,
+      });
     }
   }
   if (node.where) frame = frame.filter(expression(node.where));
@@ -231,7 +474,9 @@ function query(
   );
   if (
     star &&
-    (node.groupBy?.length || node.orderBy?.some((o) => position(o.by) != null))
+    (node.distinct === "distinct" ||
+      node.groupBy?.length ||
+      node.orderBy?.some((o) => position(o.by) != null))
   )
     return new DataFrame(
       resolveColumns(
@@ -253,6 +498,31 @@ function position(node: SqlNode): number | undefined {
   }
 }
 
+function orderKeys(
+  node: SelectFromStatement,
+  fields: Expr[],
+  bindings?: Bindings,
+) {
+  return (node.orderBy ?? []).map(({ by }) => {
+    const index = position(by);
+    if (index == null) {
+      if (bindings) return expression(by, bindings);
+      if (
+        by.type !== "ref" ||
+        by.table ||
+        !fields.some((f) => f.name === by.name)
+      )
+        throw new Error("UNION ORDER BY expects an output name or position");
+      return col(by.name);
+    }
+    if (!Number.isSafeInteger(index) || index < 1 || index > fields.length)
+      throw new RangeError(
+        `ORDER BY position ${index} is outside the select list`,
+      );
+    return fields[index - 1];
+  });
+}
+
 function project(frame: DataFrame, node: SelectFromStatement, star?: string[]) {
   const groups = (node.groupBy ?? []).map((k) => {
     if (k.type !== "ref" || k.table || k.name === "*")
@@ -266,7 +536,9 @@ function project(frame: DataFrame, node: SelectFromStatement, star?: string[]) {
   for (const c of node.columns ?? []) if (c.alias) reserved.add(c.alias.name);
   let next = 0;
   const aggregate = (call: ExprCall, value: Expr) => {
-    const id = JSON.stringify(call);
+    const id = JSON.stringify(call, (k, v) =>
+      k === "_location" ? undefined : v,
+    );
     let agg = aggregates.get(id);
     if (!agg) {
       let name: string;
@@ -293,15 +565,7 @@ function project(frame: DataFrame, node: SelectFromStatement, star?: string[]) {
         ),
       })
     : undefined;
-  const keys = (node.orderBy ?? []).map(({ by }) => {
-    const index = position(by);
-    if (index == null) return expression(by, { aggregate, aliases: outputs });
-    if (!Number.isSafeInteger(index) || index < 1 || index > fields.length)
-      throw new RangeError(
-        `ORDER BY position ${index} is outside the select list`,
-      );
-    return fields[index - 1];
-  });
+  const keys = orderKeys(node, fields, { aggregate, aliases: outputs });
   if (groups.length || aggregates.size) {
     const aggs = [...aggregates.values()];
     const available = new Set([...groups, ...aggs.map((a) => a.name)]);
@@ -310,14 +574,26 @@ function project(frame: DataFrame, node: SelectFromStatement, star?: string[]) {
         throw new Error(
           `Column "${name}" must appear in GROUP BY or an aggregate`,
         );
-    frame = groups.length ? frame.groupBy(groups).agg(aggs) : frame.agg(aggs);
+    frame = new DataFrame(
+      aggregatePlan(
+        frame.plan,
+        groups.map((name) => col(name)),
+        aggs,
+        sqlKey,
+      ),
+    );
   }
   if (having) frame = frame.filter(having);
   // Keep sort-only inputs available through ranking. Only visible fields define distinctness.
   if (node.distinct === "distinct")
-    frame = fields.some((f) => f.name === "*")
-      ? frame.distinct()
-      : frame.distinct(fields);
+    frame = frame.distinct(fields.map((f) => f.apply(sqlKey)));
+  return rank(frame, node, keys).select(fields);
+}
+
+function rank(frame: DataFrame, node: SelectFromStatement, keys: Expr[]) {
+  // Repeated LIMIT or OFFSET clauses can leave a parser position here.
+  if (node.limit != null && typeof node.limit !== "object")
+    throw new SyntaxError("Expected a single LIMIT and OFFSET per query");
   if (node.orderBy?.length)
     frame = frame.sort(keys, {
       desc: node.orderBy.map((o) => o.order === "DESC"),
@@ -325,16 +601,21 @@ function project(frame: DataFrame, node: SelectFromStatement, star?: string[]) {
         o.nulls ? o.nulls === "FIRST" : o.order === "DESC",
       ),
     });
-  if (node.limit?.offset)
-    frame = frame.offset(numberLiteral(node.limit.offset));
-  if (node.limit?.limit) frame = frame.limit(numberLiteral(node.limit.limit));
-  return frame.select(fields);
+  const offset = node.limit?.offset && numberLiteral(node.limit.offset);
+  const limit = node.limit?.limit && numberLiteral(node.limit.limit);
+  // Give the sort the page boundary so Top K only retains offset + limit rows.
+  if (keys.length && offset && limit && Number.isSafeInteger(offset + limit))
+    return frame.limit(offset + limit).offset(offset);
+  if (offset != null) frame = frame.offset(offset);
+  if (limit != null) frame = frame.limit(limit);
+  return frame;
 }
 export function sql(
   text: string,
   tables: Record<string, DataFrame> = {},
 ): DataFrame {
-  const statements = parse(text);
+  const source = { text, tails: new Set<number>() };
+  const statements = parseQuery(source);
   const stmt = statements[0];
   if (
     statements.length !== 1 ||
@@ -345,10 +626,10 @@ export function sql(
     )
   )
     throw new Error("Expected a single SELECT statement");
-  return query(stmt, tables);
+  return query(stmt, tables, source);
 }
 export function sqlExpr(text: string): Expr {
-  const statements = parse("SELECT " + text),
+  const statements = parseSql("SELECT " + text),
     stmt = statements[0];
   if (
     statements.length !== 1 ||

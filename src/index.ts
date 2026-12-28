@@ -44,11 +44,13 @@ export type { Reduction } from "./aggregate.js";
 export type {
   JoinOptions,
   JoinType,
+  PivotLabel,
   ExplodeOptions,
   AsOfOptions,
 } from "./relational.js";
 export * from "./functions.js";
 export * as functions from "./functions.js";
+export type { JsonNumberOptions } from "./json.js";
 export {
   FileRef,
   guessMimeType,

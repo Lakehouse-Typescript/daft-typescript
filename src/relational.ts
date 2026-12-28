@@ -8,7 +8,7 @@ import {
   valueAt,
   type Row,
 } from "./core.js";
-import { Batch, exprs, type Expr, type Selection } from "./expr.js";
+import { Batch, exprs, refs, type Expr, type Selection } from "./expr.js";
 import {
   aggregatePlan,
   batches,
@@ -16,7 +16,7 @@ import {
   transform,
   type Plan,
 } from "./plan.js";
-import { reduce, type Reduction } from "./aggregate.js";
+import { Accumulator, type Reduction } from "./aggregate.js";
 
 export type JoinType =
   "inner" | "left" | "right" | "outer" | "full" | "anti" | "semi" | "cross";
@@ -242,45 +242,153 @@ export function explodePlan(
     },
   };
 }
+export type PivotLabel =
+  string | { readonly value: unknown; readonly name: string };
+
+function pivotText(value: unknown, id: string) {
+  // A struct may have a null prototype or a field named toString.
+  if (
+    value &&
+    typeof value === "object" &&
+    typeof value.toString !== "function"
+  )
+    return id;
+  return String(value);
+}
+
+function pivotNames(groups: string[], labels: Map<string, string>) {
+  // Reserve original names so a suffix for "null" never takes a real "null_1".
+  const reserved = new Set(labels.values());
+  const used = new Set(groups);
+  const next = new Map<string, number>();
+  return Array.from(labels, ([id, label]) => {
+    const base = label || "empty";
+    let name = base;
+    if (used.has(name) || (!label && reserved.has(name))) {
+      let suffix = next.get(base) ?? 1;
+      do name = base + "_" + suffix++;
+      while (used.has(name) || reserved.has(name));
+      next.set(base, suffix);
+    }
+    used.add(name);
+    return { id, name };
+  });
+}
+
 export function pivotPlan(
   plan: Plan,
   keys: Expr[],
   column: string,
   value: string,
   op: Reduction,
-  labels?: string[],
+  labels?: readonly PivotLabel[],
 ): Plan {
-  return transform(
-    plan,
-    `Pivot ${column}`,
-    async (b, ctx) => {
-      requireColumns(b.names, [column, value]);
-      const wanted = labels ?? [
-        ...new Set(b.rows.map((r) => String(r[column]))),
-      ];
-      const names = unique([...keys.map((k) => k.name), ...wanted]);
-      const rows: Row[] = [];
-      for (const { fields, indices } of await partition(b, keys)) {
-        const values = new Map<string, unknown[]>();
-        for (const i of indices) {
-          const label = String(b.rows[i][column]);
-          if (!values.has(label)) values.set(label, []);
-          values.get(label)!.push(b.rows[i][value]);
-        }
-        rows.push({
-          ...fields,
-          ...Object.fromEntries(
-            wanted.map((n) => [
-              n,
-              values.has(n) ? reduce(values.get(n)!, op) : null,
-            ]),
-          ),
-        });
+  const groupNames = unique(rowKeys(keys).map((e) => e.name));
+  const requested = labels?.map((label) => {
+    if (typeof label === "string") return { name: label, id: undefined };
+    if (!label || typeof label !== "object" || !Object.hasOwn(label, "value"))
+      throw new TypeError("Expected a pivot label or { value, name }");
+    return { name: label.name, id: key(label.value) };
+  });
+  const names =
+    requested && unique([...groupNames, ...requested.map((l) => l.name)]);
+  const projection = [...new Set([...refs(keys), column, value])];
+  return {
+    label: `Pivot ${column}`,
+    names,
+    parents: [plan],
+    async *run(ctx) {
+      const groups = new Map<
+        string,
+        { fields: Row; cells: Map<string, Accumulator> }
+      >();
+      const discovered = new Map<string, string>();
+      const selected = new Set<string>();
+      const byName = new Map<string, string | undefined>();
+      for (const { id, name } of requested ?? []) {
+        if (id === undefined) byName.set(name, undefined);
+        else selected.add(id);
       }
-      return new Batch(names, rows, ctx);
+
+      // Only output names use text. Cell identity follows groupBy for every key type.
+      function include(label: unknown, id: string) {
+        if (!requested) {
+          if (!discovered.has(id)) discovered.set(id, pivotText(label, id));
+          return true;
+        }
+        if (byName.size) {
+          const name = pivotText(label, id);
+          if (byName.has(name)) {
+            const previous = byName.get(name);
+            if (previous !== undefined && previous !== id)
+              throw new Error(
+                `Ambiguous pivot label "${name}". Use { value, name } to select an exact value.`,
+              );
+            byName.set(name, id);
+            return true;
+          }
+        }
+        return selected.has(id);
+      }
+
+      // Discover the schema and aggregate the same pass, including one-shot sources.
+      for await (const b of plan.run({
+        ...ctx,
+        projection,
+        schemaOnly: false,
+      })) {
+        requireColumns(b.names, projection);
+        const vectors = ctx.schemaOnly ? [] : await b.vectors(keys);
+        for (const [i, row] of b.rows.entries()) {
+          const id = key(row[column]);
+          const wanted = include(row[column], id);
+          if (ctx.schemaOnly) continue;
+          const values = vectors.map((v) => v[i]);
+          const groupId = key(values);
+          let group = groups.get(groupId);
+          if (!group) {
+            group = {
+              fields: Object.fromEntries(
+                groupNames.map((name, j) => [name, values[j]]),
+              ),
+              cells: new Map(),
+            };
+            groups.set(groupId, group);
+          }
+          if (!wanted) continue;
+          let state = group.cells.get(id);
+          if (!state) {
+            state = new Accumulator(op);
+            group.cells.set(id, state);
+          }
+          state.add(row[value]);
+        }
+      }
+      const outputs =
+        requested?.map(({ id, name }) => ({
+          id: id ?? byName.get(name),
+          name,
+        })) ?? pivotNames(groupNames, discovered);
+      function* rows() {
+        for (const { fields, cells } of groups.values()) {
+          yield {
+            ...fields,
+            ...Object.fromEntries(
+              outputs.map(({ id, name }) => [
+                name,
+                id === undefined ? null : (cells.get(id)?.finish() ?? null),
+              ]),
+            ),
+          };
+        }
+      }
+      yield* batches(
+        rows(),
+        ctx,
+        names ?? [...groupNames, ...outputs.map((l) => l.name)],
+      );
     },
-    { global: true },
-  );
+  };
 }
 export type SetOp =
   | "concat"

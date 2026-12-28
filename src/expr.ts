@@ -24,6 +24,7 @@ import {
   type Reduction,
 } from "./aggregate.js";
 import { mediaNamespaces } from "./modalities.js";
+import { jsonParser, type JsonNumberOptions } from "./json.js";
 
 export type Column = string | Expr;
 export type Selection = Column | readonly Column[];
@@ -189,7 +190,7 @@ function castValue(x: unknown, type: CastType): unknown {
   }
   throw new TypeError(`Cannot cast ${String(x)} to ${type}`);
 }
-function arithmetic(
+export function arithmetic(
   a: unknown,
   b: unknown,
   op: "+" | "-" | "*" | "/" | "%" | "**",
@@ -644,7 +645,7 @@ export class Expr<T = unknown> {
         map((x) => [...x].slice(start, end).join("")),
       normalize: (form: "NFC" | "NFD" | "NFKC" | "NFKD" = "NFC") =>
         map((x) => x.normalize(form)),
-      json: () => map((x) => JSON.parse(x) as unknown),
+      json: (options: JsonNumberOptions = {}) => map(jsonParser(options)),
     };
   }
   get list() {

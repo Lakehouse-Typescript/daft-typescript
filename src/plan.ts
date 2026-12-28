@@ -81,7 +81,7 @@ export async function materialize(
   return new Batch(names, rows, ctx);
 }
 
-function* split(b: Batch, ctx: Context) {
+export function* split(b: Batch, ctx: Context) {
   if (b.rows.length <= ctx.batchSize) {
     yield b;
     return;
@@ -292,7 +292,12 @@ export function cachePlan(parent: Plan): Plan {
   };
 }
 
-export function aggregatePlan(parent: Plan, keys: Expr[], aggs: Expr[]): Plan {
+export function aggregatePlan(
+  parent: Plan,
+  keys: Expr[],
+  aggs: Expr[],
+  normalizeKey?: (value: unknown) => unknown,
+): Plan {
   const names = unique([...keys, ...aggs].map((e) => e.name));
   const reducers = aggs.map((e) => e.reducer!);
   const inputs = reducers.map((r) => r.input);
@@ -330,7 +335,14 @@ export function aggregatePlan(parent: Plan, keys: Expr[], aggs: Expr[]): Plan {
             // A single key needs a tuple only when its group is created.
             const values =
               keys.length > 1 ? keyVectors.map((v) => v[i]) : undefined;
-            const groupKey = key(values ?? keyVectors[0][i]);
+            // Normalize only the lookup. The first row supplies the output keys.
+            const groupKey = normalizeKey
+              ? key(
+                  values
+                    ? values.map(normalizeKey)
+                    : normalizeKey(keyVectors[0][i]),
+                )
+              : key(values ?? keyVectors[0][i]);
             group = groups.get(groupKey);
             if (!group) {
               group = start(values ?? [keyVectors[0][i]]);

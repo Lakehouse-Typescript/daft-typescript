@@ -160,6 +160,13 @@ export function compare(a: unknown, b: unknown): number {
   if (equal(a, b)) return 0;
   if (a == null || Number.isNaN(a)) return 1;
   if (b == null || Number.isNaN(b)) return -1;
+  // A sorted column can cross the safe integer boundary. Relational
+  // comparisons preserve all bigint bits even when the other side is a number.
+  if (
+    (typeof a === "bigint" && typeof b === "number") ||
+    (typeof b === "bigint" && typeof a === "number")
+  )
+    return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a !== typeof b)
     throw new TypeError("Cannot order values of different types");
   if (typeof a === "object" && !(a instanceof Date))
