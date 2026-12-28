@@ -169,6 +169,18 @@ export function compare(a: unknown, b: unknown): number {
     return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a !== typeof b)
     throw new TypeError("Cannot order values of different types");
+  if (typeof a === "string" && typeof b === "string") {
+    // UTF-8 binary order follows code points. Comparing UTF-16 code units
+    // places supplementary characters ahead of U+E000 through U+FFFF.
+    const end = Math.min(a.length, b.length);
+    for (let i = 0; i < end;) {
+      const left = a.codePointAt(i)!;
+      const right = b.codePointAt(i)!;
+      if (left !== right) return left < right ? -1 : 1;
+      i += left > 0xffff ? 2 : 1;
+    }
+    return a.length < b.length ? -1 : 1;
+  }
   if (typeof a === "object" && !(a instanceof Date))
     return key(a) < key(b) ? -1 : 1;
   return a < b ? -1 : 1;

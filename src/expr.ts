@@ -109,7 +109,7 @@ export function literal(value: unknown): Expr {
 export function refs(inputs: Expr[]) {
   return [...new Set(inputs.flatMap((e) => e.refs))];
 }
-function scopeOf(inputs: Expr[]): Scope {
+export function scopeOf(inputs: Expr[]): Scope {
   const scopes = new Set(inputs.map((e) => e.scope));
   if (scopes.has("aggregate") && (scopes.has("row") || scopes.has("window")))
     throw new Error("Use over() to mix aggregates and rows");
@@ -769,7 +769,12 @@ function conditional(condition: Expr, then: unknown, otherwise: unknown): Expr {
     no = literal(otherwise);
   const inputs = [condition, yes, no],
     scope = scopeOf(inputs);
-  if (scope !== "row")
+  if (scope === "literal" || scope === "aggregate")
+    return new Expr(yes.name, refs(inputs), scope, async (batch) => {
+      const [test] = await batch.eval(condition);
+      return test == null ? [null] : batch.eval(bool(test) ? yes : no);
+    });
+  if (scope === "window")
     return combine(
       inputs,
       (c, a, b) => (c == null ? null : bool(c) ? a : b),

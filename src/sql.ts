@@ -1,5 +1,6 @@
 import {
   parse,
+  parseWithComments,
   astVisitor,
   locationOf,
   type Expr as SqlNode,
@@ -14,10 +15,10 @@ import {
   arithmetic,
   col,
   lit,
-  coalesce,
   countRows,
   reduction,
   refs,
+  scopeOf,
   when,
 } from "./expr.js";
 import { SqlSum } from "./aggregate.js";
@@ -25,11 +26,52 @@ import { aggregatePlan, resolveColumns, selectPlan } from "./plan.js";
 import { DataFrame, fromRows } from "./frame.js";
 import { equal, numberValue } from "./core.js";
 
+// The parser puts || at the same precedence as + and -. Reparse mixed
+// expressions using its lower-precedence | token, then restore ||. Only
+// operator positions change, keeping literal digits and UNION offsets intact.
+function parseConcatenation(text: string, locationTracking: boolean) {
+  const { ast, comments } = parseWithComments(text, { locationTracking: true });
+  if (ast.length !== 1) return ast;
+  const chars = text.split("");
+  for (const comment of comments) {
+    const { start, end } = locationOf(comment);
+    chars.fill(" ", start, end);
+  }
+  const clean = chars.join("");
+  let changed = false;
+  astVisitor((v) => ({
+    binary(node) {
+      if (node.op === "|") throw new Error("Unsupported SQL operator: |");
+      if (node.op === "||") {
+        const at = clean.indexOf("||", locationOf(node.left).end);
+        if (at < 0 || at >= locationOf(node.right).start)
+          throw new SyntaxError("Expected SQL concatenation operator");
+        chars[at + 1] = " ";
+        changed = true;
+      }
+      v.super().binary(node);
+    },
+  })).statement(ast[0]);
+  if (!changed) return ast;
+  const statements = parse(chars.join(""), { locationTracking });
+  astVisitor((v) => ({
+    binary(node) {
+      if (node.op === "|") node.op = "||";
+      v.super().binary(node);
+    },
+  })).statement(statements[0]);
+  return statements;
+}
+
 // The parser converts integer tokens to Number. Keep their original digits on
 // the parsed node so aggregate identity and literal evaluation agree.
 function parseSql(text: string, trackLocations = false) {
   const wide = /\d{16}/.test(text);
-  const statements = parse(text, { locationTracking: trackLocations || wide });
+  const locationTracking = trackLocations || wide;
+  const statements =
+    text.includes("||") && /[+-]/.test(text)
+      ? parseConcatenation(text, locationTracking)
+      : parse(text, { locationTracking });
   if (wide && statements.length === 1) {
     astVisitor(() => ({
       constant(node) {
@@ -75,6 +117,23 @@ function fractional(value: unknown) {
   return Number.isFinite(value) && !Number.isInteger(value);
 }
 
+function sqlConcat(a: unknown, b: unknown) {
+  if (Array.isArray(a) && Array.isArray(b)) return [...a, ...b];
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    const joined = new Uint8Array(a.length + b.length);
+    joined.set(a);
+    joined.set(b, a.length);
+    return joined;
+  }
+  const scalar = (x: unknown) =>
+    typeof x === "string" ||
+    typeof x === "number" ||
+    typeof x === "bigint" ||
+    typeof x === "boolean";
+  if (scalar(a) && scalar(b)) return String(a) + String(b);
+  throw new TypeError("SQL || expects scalars, two lists or two binary values");
+}
+
 function sqlArithmetic(
   a: unknown,
   b: unknown,
@@ -106,6 +165,31 @@ function sqlArithmetic(
 interface Bindings {
   aggregate: (node: ExprCall, value: Expr) => Expr;
   aliases?: Map<string, Expr>;
+}
+
+function sqlCoalesce(args: Expr[]) {
+  const scope = scopeOf(args);
+  return new Expr(args[0].name, refs(args), scope, async (batch) => {
+    if (scope === "literal" || scope === "aggregate") {
+      for (const arg of args) {
+        const [value] = await batch.eval(arg);
+        if (value != null) return [value];
+      }
+      return [null];
+    }
+    // Evaluate a fallback only on the rows that still need it. The first
+    // vector belongs to the batch cache and may feed another expression.
+    const output = (await batch.vector(args[0])).slice();
+    let missing = output.flatMap((value, i) => (value == null ? [i] : []));
+    for (let i = 1; i < args.length && missing.length; i++) {
+      const values = await batch.subset(missing).vector(args[i]);
+      missing = missing.filter((index, j) => {
+        output[index] = values[j];
+        return values[j] == null;
+      });
+    }
+    return output;
+  });
 }
 
 const reductions = new Map<string, (x: Expr, distinct: boolean) => Expr>([
@@ -155,7 +239,7 @@ function call(node: ExprCall, bindings?: Bindings): Expr {
     return bindings?.aggregate(node, value) ?? value;
   }
   const args = node.args.map((arg) => expression(arg, bindings));
-  if (name === "coalesce" && args.length) return coalesce(...args);
+  if (name === "coalesce" && args.length) return sqlCoalesce(args);
   if (args.length !== 1) throw new Error(`Expected one argument to ${name}`);
   const x = args[0];
   switch (name) {
@@ -238,7 +322,7 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
       const op = node.op;
       switch (op) {
         case "||":
-          return x.add(y);
+          return x.zip(y, sqlConcat);
         case "+":
         case "-":
         case "*":

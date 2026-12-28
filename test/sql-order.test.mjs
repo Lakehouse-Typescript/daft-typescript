@@ -7,6 +7,39 @@ const sales = fromColumns({
   amount: [1, 20, 4, 20, null, null],
 });
 
+test("UTF-8 ordering agrees for filters, extrema, full sorts and top rows", async () => {
+  const prefix = "region/𝔤".repeat(8);
+  const suffixes = ["🚚", "！", "\u{10000}", "\ue000", "", "🚚west", "😃"];
+  const labels = suffixes.map((suffix) => prefix + suffix);
+  const expected = [...labels].sort((a, b) =>
+    Buffer.compare(Buffer.from(a), Buffer.from(b)),
+  );
+  const data = fromColumns({ label: [...labels, null] });
+  for (const batchSize of [1, 3, 12]) {
+    assert.deepEqual(
+      (await data.sort("label").toColumns({ batchSize })).label,
+      [...expected, null],
+    );
+    assert.deepEqual(
+      await sql("SELECT MIN(label) AS lo, MAX(label) AS hi FROM data", {
+        data,
+      }).collect({ batchSize }),
+      [{ lo: prefix, hi: prefix + "🚚west" }],
+    );
+    assert.deepEqual(
+      (
+        await sql(
+          "SELECT label FROM data WHERE label > '" +
+            prefix +
+            "！' ORDER BY label DESC LIMIT 3",
+          { data },
+        ).toColumns({ batchSize })
+      ).label,
+      expected.slice(-3).reverse(),
+    );
+  }
+});
+
 test("group ranking uses the same values for aggregate calls, aliases and positions", async () => {
   for (const by of ["count(*)", "n", "2", "+2"]) {
     const report = sql(

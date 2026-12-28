@@ -179,6 +179,12 @@ console.log(await expensive.collect());
 
 The SQL entry point builds the same lazy execution plan from a single SELECT and explicitly registered DataFrames. See the [supported SQL clauses and execution details](FEATURES.md).
 
+Use `tenant || ':' || account` to build a text label from strings, numbers, booleans and exact integers. Arithmetic runs first, so `'order-' || id + 1` labels the next order. Two lists join into a list and two binary values join into a byte array. A null operand produces null.
+
+String comparisons, sorting, `MIN` and `MAX` use Unicode code point order, matching binary UTF-8 order for valid text. This keeps the same ranking across SQL and DataFrame operations.
+
+`COALESCE` evaluates each fallback for the rows that still need a value. For example, `COALESCE(label, 'order-' || id)` keeps existing labels and computes the remaining ones from the order ID. `CASE` selects a branch for each row, with null conditions falling through to the next choice. Grouped queries compute their aggregate inputs before selecting a result branch.
+
 SQL keeps integer literals in the JavaScript safe range as `number` and larger magnitudes as `bigint`. Adding, subtracting or multiplying two safe integers promotes a wide result to `bigint`. For example, `9007199254740991 + 2` yields `9007199254740993n`. Arithmetic with a `bigint` and a safe integer uses `bigint` rules, including division toward zero. `ABS` and `ROUND` preserve `bigint` precision.
 
 SQL `SUM` combines safe integers and `bigint` values exactly. A group returns a `bigint` when it includes a `bigint` or its integer total exceeds the safe range. Other safe integer totals stay numbers. This keeps adjacent totals distinct in `HAVING` and `ORDER BY`. For fractional measurements, use JavaScript numbers throughout the group. The DataFrame method `.sum()` continues to take one numeric type per group.

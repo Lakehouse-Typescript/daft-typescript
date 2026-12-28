@@ -25,7 +25,7 @@ function rand(n) {
 function sample(n, values) {
   return Array.from({ length: n }, () => values[rand(values.length)]);
 }
-const keys = ["a", "β", "x", "ab", null, null];
+const keys = ["a", "β", "x", "ab", "shop-！", "shop-🚚", null, null];
 const cases = Array.from({ length: Number(process.env.CASES ?? 30) }, () => {
   const n = 7 + rand(18),
     m = 5 + rand(8);
