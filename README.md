@@ -1,224 +1,31 @@
-# Daft TypeScript — DataFrames for tables and media
+# Daft TypeScript — Multimodal DataFrames and vector search
 
-Process tables, images, audio, video, documents and embeddings in one lazy DataFrame. Read files in batches, run a model on tensors, and search the results in Lance.
-
-Node.js 22.15+ · [Quick start](#quick-start) · [Features](FEATURES.md) · [Examples](examples) · [Development](#development) · [License](#license)
-
-This independent TypeScript implementation follows [Daft's DataFrame and multimodal model](https://docs.daft.ai/en/stable/modalities/overview/). The package uses ES modules. Python Daft serves as a reference for an optional local comparison suite.
+Process tables, images, text, audio and video with lazy DataFrames in Node.js. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/). Build a query in TypeScript, run it in batches and search the resulting embeddings.
 
 ## Quick start
 
-From a source checkout, install the dependencies and run the image search.
+Use Node.js 22.15+ in the checkout. Run the [image search example](examples/search.mjs).
 
 ```sh
 npm ci
 npm run demo
 ```
 
-The demo creates three tiny PNG files in a temporary directory. A PyTorch batch computes mean RGB values, then Lance stores each vector and retrieves the two closest colors to pure blue. The output gives cosine similarity.
+The demo creates three small PNGs in a temporary directory. A PyTorch batch computes mean RGB values, then Lance stores the vectors. Searching for pure blue returns the two nearest colors with their cosine similarity scores.
 
 ```text
 ocean 0.940
 sky 0.763
 ```
 
-Try the text and worker examples with `node examples/documents.mjs` and `node examples/ray.mjs`. Run `npm pack` to build a tarball for another project, then install it there with `npm install /path/to/daft-typescript-0.1.0.tgz`.
+Run `node examples/documents.mjs` for text or `node examples/ray.mjs` for worker execution. To use Daft in a separate project, install the archive produced by `npm pack`.
 
-## Query a table
+## Build a pipeline
 
-Use the in-memory sales table to check the filter and aggregation first.
-Then try the same expressions on a [Parquet scan](#scan-parquet-from-object-storage)
-or [SQL result](#read-sql-results).
+- [Group and filter sales](GUIDE.md#query-a-table) with typed expressions.
+- [Preview a Parquet dataset](GUIDE.md#preview-a-partitioned-dataset) from object storage.
+- [Prepare image batches](GUIDE.md#prepare-image-batches) for a model.
 
-```ts
-import { col, countRows, fromColumns } from "daft-typescript";
+[DataFrame guide](GUIDE.md) · [Examples](examples) · [Development](GUIDE.md#development)
 
-const sales = fromColumns({
-  store: ["west", "east", "west", "east"],
-  units: [3, 4, 5, 1],
-  price: [10, 2, 4, 6],
-});
-
-const report = sales
-  .filter(col("units").gte(2))
-  .withColumn("amount", col("units").mul(col("price")))
-  .groupBy("store")
-  .agg(col("amount").sum().alias("revenue"), countRows().alias("orders"))
-  .sort("revenue", { desc: true });
-
-console.log(report.explain());
-console.log(await report.collect());
-// [{ store: "west", revenue: 50, orders: 2 }, { store: "east", revenue: 8, orders: 1 }]
-```
-
-A transformation returns a new plan. Call `collect()` for row objects, `toColumns()` for column arrays, or `toArrow()` for an Arrow table. Use `for await (const row of report)` for incremental consumption. `cache()` shares the first successful materialization across actions.
-
-TypeScript infers input fields, including typed numeric arrays. Use `sales.col("store").map(name => name.toUpperCase())` for an inferred callback parameter. In a dynamic file scan, use `col<string>("store")` to specify the input type.
-
-For a preview across several sources, give each source the same column names in the same order. Then `concat` and `unionAll` stream batches in order and open the next source when the preview needs more rows.
-
-```ts
-import { range } from "daft-typescript";
-
-const preview = range(2).concat(range(2, 1_000_000)).limit(3);
-console.log(await preview.toColumns()); // { id: [0, 1, 2] }
-```
-
-## Scan Parquet from object storage
-
-`readParquet` accepts file paths, globs, byte views, ArrayBuffers and objects with a numeric `size` and a `readRange(offset, length, signal?)` method. Mix them in an array to scan files in order. A range reader lets Daft request the footer and selected columns directly.
-
-```ts
-import { readParquet } from "daft-typescript";
-import { Operator } from "opendal-typescript";
-
-const store = Operator.fromUri("s3://warehouse");
-try {
-  const source = await store.openRangeSource("orders.parquet");
-  const orders = readParquet(source).select("id", "amount").limit(10);
-  console.log(await orders.collect());
-} finally {
-  await store.close();
-}
-```
-
-For this S3 example, add `opendal-typescript` and `@aws-sdk/client-s3` to your project. You can also supply your own range reader. Return exactly the requested bytes and keep the reader open for every action on the lazy frame. Pass a signal to `readParquet` for the scan or to `collect` for a single action.
-
-### Preview a partitioned dataset
-
-Pass an async generator function to `readParquet` to open files on demand. Each action starts a fresh listing. A limit closes the listing once the preview is full, so a later action can still read the complete dataset. Use this inside the preceding `try` block while the store is open, in place of the single-file scan.
-
-```ts
-const orders = readParquet(async function* (options) {
-  const files = await store.lister("orders/", { ...options, glob: "*.parquet" });
-  try {
-    for await (const entry of files) {
-      yield await store.openRangeSource(entry.path(), options);
-    }
-  } finally {
-    await files.close();
-  }
-}, { timestamps: "date" });
-console.log(await orders.columnNames());
-console.log(await orders.limit(3).collect());
-```
-
-Run the [in-memory example](examples/partition-preview.mjs) in a project with local builds of `daft-typescript`, `opendal-typescript` and `parquet-typescript`. It writes three two-row files. The preview opens two files and the full scan totals 75 across all three.
-
-```sh
-node node_modules/daft-typescript/examples/partition-preview.mjs
-```
-
-For a range source, `columnNames()` reads the first file’s header and footer. The default timestamp mode keeps the reader’s integer ticks. Use `timestamps: "date"` for top-level JavaScript dates. Each timestamp maps to the millisecond containing it, so one microsecond before the Unix epoch becomes `1969-12-31T23:59:59.999Z`.
-
-## Read SQL results
-
-Pass `await db.query(sql)` to `fromQueryResult` or `DataFrame.fromQueryResult`. DuckDB, Doris and Greptime supply named records. Iceberg SQL and Spark SQL supply positional rows. Both forms preserve the selected column order and the names of empty results.
-
-```ts
-import { fromQueryResult } from "daft-typescript";
-
-const orders = fromQueryResult({
-  columns: ["id", "store"],
-  rows: [{ store: "Oslo", id: 9007199254740993n }],
-});
-console.log(await orders.select("id").collect()); // [{ id: 9007199254740993n }]
-```
-
-Columns can be names or objects with a `name` field. Use unique, nonempty aliases, one value per column and `null` for SQL NULL. The frame takes a snapshot of collected rows and keeps native values such as `bigint` and byte arrays.
-
-For streaming results, `fromQueryStream` accepts a factory that returns column
-names and an async iterable of rows. Each action opens a fresh cursor. For
-example, with a `doris-typescript` database named `db` and a `sales` table,
-pass the caller’s abort signal through to the query.
-
-```ts
-import { fromQueryStream } from "daft-typescript";
-
-const frame = fromQueryStream((options) => ({
-  columns: ["store", "units"],
-  rows: db.stream("SELECT store, units FROM sales", [], options),
-}));
-console.log(await frame.limit(10).collect());
-```
-
-The preview closes the cursor after ten rows. Keep the database open until
-the last action completes.
-
-## Prepare image batches
-
-```ts
-import { col, decodeImage, readFiles } from "daft-typescript";
-
-const images = readFiles("photos/**/*.png")
-  .withColumn(
-    "image",
-    decodeImage("file", { onError: "null", maxPixels: 8_000_000 }),
-  )
-  .dropNull("image")
-  .select(
-    "path",
-    col("image")
-      .image.resize(224, 224)
-      .image.toTensor({ layout: "CHW", normalize: true })
-      .alias("pixels"),
-  );
-
-for await (const batch of images.intoBatches({
-  batchSize: 8,
-  concurrency: 4,
-})) {
-  console.log(batch.length, batch[0].path);
-}
-```
-
-Each file starts as a reference. The decode step reads the bytes on demand. A shared expression runs once per batch, and an explicit projection can skip unused decodes. Use smaller execution batches for large images and clips.
-
-[The image example](examples/search.mjs) runs the full pipeline through a tensor model and a Lance nearest-neighbor query. [The document example](examples/documents.mjs) uses a small word-count model. Replace its callback with a batch embedding function that returns one vector for each input.
-
-## Combine SQL and expressions
-
-```ts
-import { fromRows, sql } from "daft-typescript";
-
-const items = fromRows([
-  { name: "Tea", price: 3 },
-  { name: "Coffee", price: 5 },
-]);
-const expensive = sql(
-  "SELECT upper(name) AS label, price FROM items WHERE price > 3 ORDER BY price DESC",
-  { items },
-);
-console.log(await expensive.collect());
-// [{ label: "COFFEE", price: 5 }]
-```
-
-The SQL entry point builds the same lazy execution plan from a single SELECT and explicitly registered DataFrames. See the [supported SQL clauses and execution details](FEATURES.md).
-
-## Guides
-
-[Image search](examples/search.mjs) · [Document retrieval](examples/documents.mjs) · [Ray workers](examples/ray.mjs)
-
-## Development
-
-| Command                | Work performed                                                                                                            |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `npm test`             | Build, strict consumer types, relational semantics, streaming, local HTTP, file formats, media, inference and Ray workers |
-| `npm run test:package` | Pack the library, install it offline in a temporary project, compile a consumer and run image search                      |
-| `npm run test:parity`  | Compare 31 queries per generated input with Python Daft, plus PNG tensors, Arrow IPC and Parquet                          |
-| `npm run test:local`   | Exercise the sibling FFmpeg and ImageMagick TypeScript builds on MP4, FLAC and TIFF                                       |
-| `npm run bench`        | Check grouped totals and the top ten rows under a 96 MiB V8 old-space limit                                               |
-
-The optional reference suite uses Python, Daft, PyArrow, Pillow and NumPy. An isolated environment keeps those tools separate from the Node runtime. The verified reference versions are Daft 0.7.26 and PyArrow 25.0.1.
-
-```sh
-python3 -m venv /tmp/daft-reference
-/tmp/daft-reference/bin/python -m pip install daft pyarrow pillow numpy
-PYTHON=/tmp/daft-reference/bin/python CASES=100 npm run test:parity
-```
-
-The reference generator uses a fixed seed. `CASES` defaults to 30. The benchmark accepts `ROWS` and defaults to one million.
-
-## License
-
-[Apache License 2.0](LICENSE)
+[Features](FEATURES.md) · [Apache 2.0](LICENSE)
