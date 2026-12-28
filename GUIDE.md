@@ -179,7 +179,11 @@ console.log(await expensive.collect());
 
 The SQL entry point builds the same lazy execution plan from a single SELECT and explicitly registered DataFrames. See the [supported SQL clauses and execution details](FEATURES.md).
 
-SQL keeps integer literals in the JavaScript safe range as `number` and larger magnitudes as `bigint`. Adding, subtracting or multiplying two safe integers promotes a wide result to `bigint`. For example, `9007199254740991 + 2` yields `9007199254740993n`. Arithmetic with a `bigint` and a safe integer uses `bigint` rules, including division toward zero. `ABS` and `ROUND` preserve `bigint` precision. Use one numeric type per input to `SUM`.
+SQL keeps integer literals in the JavaScript safe range as `number` and larger magnitudes as `bigint`. Adding, subtracting or multiplying two safe integers promotes a wide result to `bigint`. For example, `9007199254740991 + 2` yields `9007199254740993n`. Arithmetic with a `bigint` and a safe integer uses `bigint` rules, including division toward zero. `ABS` and `ROUND` preserve `bigint` precision.
+
+SQL `SUM` combines safe integers and `bigint` values exactly. A group returns a `bigint` when it includes a `bigint` or its integer total exceeds the safe range. Other safe integer totals stay numbers. This keeps adjacent totals distinct in `HAVING` and `ORDER BY`. For fractional measurements, use JavaScript numbers throughout the group. The DataFrame method `.sum()` continues to take one numeric type per group.
+
+`SQRT` and arithmetic with a fractional operand use floating-point numbers. For `bigint` inputs, SQL checks that converting to a number and back preserves the exact integer. For example, a total of `9007199254740992n` supports both `SQRT(SUM(cents))` and `SUM(cents) * 0.5`. Use integer operands to keep calculations in `bigint` arithmetic for every wide total.
 
 SQL comparisons, `JOIN USING`, `GROUP BY`, `COUNT(DISTINCT ...)`, `SELECT DISTINCT` and `UNION` match numeric keys by exact value. For example, `42` matches `42n`, and `9007199254740992` and `9007199254740993n` remain separate. Groups and distinct rows keep the first input value and its type. DataFrame methods such as `.groupBy()` and `.distinct()` keep separate keys for `42` and `42n`.
 

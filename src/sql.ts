@@ -16,9 +16,11 @@ import {
   lit,
   coalesce,
   countRows,
+  reduction,
   refs,
   when,
 } from "./expr.js";
+import { SqlSum } from "./aggregate.js";
 import { aggregatePlan, resolveColumns, selectPlan } from "./plan.js";
 import { DataFrame, fromRows } from "./frame.js";
 import { equal, numberValue } from "./core.js";
@@ -59,6 +61,20 @@ function sqlKey(value: unknown) {
   return sqlEqual(value, numeric) ? numeric : value;
 }
 
+function sqlFloat(value: unknown) {
+  if (typeof value !== "bigint") return numberValue(value);
+  const n = Number(value);
+  if (!Number.isFinite(n) || BigInt(n) !== value)
+    throw new RangeError(
+      "SQL cannot represent this bigint exactly as a floating-point number",
+    );
+  return n;
+}
+
+function fractional(value: unknown) {
+  return Number.isFinite(value) && !Number.isInteger(value);
+}
+
 function sqlArithmetic(
   a: unknown,
   b: unknown,
@@ -68,6 +84,11 @@ function sqlArithmetic(
     return arithmetic(a, BigInt(b), op);
   if (typeof b === "bigint" && typeof a === "number" && Number.isSafeInteger(a))
     return arithmetic(BigInt(a), b, op);
+  if (
+    (typeof a === "bigint" && fractional(b)) ||
+    (typeof b === "bigint" && fractional(a))
+  )
+    return arithmetic(sqlFloat(a), sqlFloat(b), op);
   const result = arithmetic(a, b, op);
   // Recompute overflow from the original operands, before rounding loses a bit.
   if (
@@ -97,7 +118,11 @@ const reductions = new Map<string, (x: Expr, distinct: boolean) => Expr>([
           ? countRows()
           : x.count(),
   ],
-  ["sum", (x) => x.sum()],
+  [
+    "sum",
+    (input) =>
+      reduction({ input, op: "sum", ddof: 1, create: () => new SqlSum() }),
+  ],
   ["max", (x) => x.max()],
   ["min", (x) => x.min()],
   ["mean", (x) => x.mean()],
@@ -155,7 +180,7 @@ function call(node: ExprCall, bindings?: Bindings): Expr {
         return rounded === 0 ? 0 : rounded;
       });
     case "sqrt":
-      return x.sqrt();
+      return x.apply((v) => Math.sqrt(sqlFloat(v)));
     case "image_width":
       return x.image.width();
     case "image_height":

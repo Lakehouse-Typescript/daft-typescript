@@ -109,6 +109,19 @@ class RunningSum {
     if (kept < this.parts.length) this.parts.length = kept;
   }
 
+  // For integer inputs every retained rounding error is itself an integer.
+  // Recover those bits before converting a wide result to a single double.
+  integerResult() {
+    if (this.units === 0 && this.parts.length <= 1) {
+      const n = this.parts[0] ?? 0;
+      if (Number.isSafeInteger(n)) return n;
+    }
+    let total = BigInt(this.units) << 1023n;
+    for (const part of this.parts) total += BigInt(part);
+    const n = Number(total);
+    return Number.isSafeInteger(n) ? n : total;
+  }
+
   result(divisor = 1) {
     if (this.special !== 0) return this.special;
     if (this.units === 0) {
@@ -138,6 +151,35 @@ class RunningSum {
       }
     }
     return roundedTotal(this.units, this.parts, divisor);
+  }
+}
+
+// SQL arithmetic may promote only some rows to bigint. Keep the floating
+// expansion intact in case a later row introduces a fractional value.
+export class SqlSum {
+  private numbers?: RunningSum;
+  private integers = true;
+  private wide?: bigint;
+
+  add(x: unknown) {
+    if (x == null) return;
+    if (typeof x === "bigint") this.wide = (this.wide ?? 0n) + x;
+    else {
+      const n = numberValue(x);
+      this.integers &&= Number.isSafeInteger(n);
+      (this.numbers ??= new RunningSum()).add(n);
+    }
+    if (!this.integers && this.wide !== undefined)
+      throw new TypeError(
+        "SQL SUM accepts only safe integer numbers alongside bigint values",
+      );
+  }
+
+  finish() {
+    if (!this.numbers) return this.wide ?? null;
+    if (!this.integers) return this.numbers.result();
+    const n = this.numbers.integerResult();
+    return this.wide === undefined ? n : this.wide + BigInt(n);
   }
 }
 

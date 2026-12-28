@@ -235,7 +235,31 @@ export interface Reducer {
   input: Expr;
   op: Reduction;
   ddof: number;
+  create?: () => Pick<Accumulator, "add" | "finish">;
 }
+
+export function createAccumulator(reducer: Reducer) {
+  return reducer.create?.() ?? new Accumulator(reducer.op, reducer.ddof);
+}
+
+export function reduction(reducer: Reducer) {
+  const { input, ddof } = reducer;
+  integer(ddof, "ddof");
+  if (input.scope === "aggregate" || input.scope === "window")
+    throw new Error("Nested aggregate or window function");
+  return new Expr(
+    input.name,
+    input.refs,
+    "aggregate",
+    async (b) => {
+      const state = createAccumulator(reducer);
+      for (const value of await b.vector(input)) state.add(value);
+      return [state.finish()];
+    },
+    reducer,
+  );
+}
+
 export class Expr<T = unknown> {
   constructor(
     readonly name: string,
@@ -511,16 +535,7 @@ export class Expr<T = unknown> {
     ]);
   }
   reduce(op: Reduction, ddof = 1) {
-    integer(ddof, "ddof");
-    if (this.scope === "aggregate" || this.scope === "window")
-      throw new Error("Nested aggregate or window function");
-    return new Expr(
-      this.name,
-      this.refs,
-      "aggregate",
-      async (b) => [reduce(await b.vector(this), op, ddof)],
-      { input: this, op, ddof },
-    );
+    return reduction({ input: this, op, ddof });
   }
   count() {
     return this.reduce("count") as Expr<number>;
@@ -591,8 +606,8 @@ export class Expr<T = unknown> {
         this.reducer &&
         !["list", "set", "median"].includes(this.reducer.op)
       ) {
-        const { input, op, ddof } = this.reducer;
-        const state = new Accumulator(op, ddof);
+        const { input } = this.reducer;
+        const state = createAccumulator(this.reducer);
         return (await b.vector(input)).map((x) => {
           state.add(x);
           return state.finish();

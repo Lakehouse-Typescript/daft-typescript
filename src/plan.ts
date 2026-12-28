@@ -1,4 +1,3 @@
-import { Accumulator } from "./aggregate.js";
 import {
   context,
   key,
@@ -11,7 +10,7 @@ import {
   type Context,
   type Row,
 } from "./core.js";
-import { Batch, type Expr, refs } from "./expr.js";
+import { Batch, createAccumulator, type Expr, refs } from "./expr.js";
 
 export interface Plan {
   label: string;
@@ -312,7 +311,7 @@ export function aggregatePlan(
   function start(values: unknown[]) {
     return {
       values,
-      states: reducers.map((r) => new Accumulator(r.op, r.ddof)),
+      states: reducers.map(createAccumulator),
     };
   }
   return {
