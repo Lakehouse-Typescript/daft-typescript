@@ -2,9 +2,11 @@
 
 Process tables, images, text, audio and video with lazy DataFrames in Node.js. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/). Build a query in TypeScript, run it in batches and search the resulting embeddings.
 
+Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+
 ## Quick start
 
-Use Node.js 22.15+ in the checkout. Run the [image search example](examples/search.mjs).
+From the checkout, run the [image search example](examples/search.mjs).
 
 ```sh
 npm ci
@@ -27,5 +29,3 @@ Run `node examples/documents.mjs` for text or `node examples/ray.mjs` for worker
 - [Prepare image batches](GUIDE.md#prepare-image-batches) for a model.
 
 [DataFrame guide](GUIDE.md) · [Examples](examples) · [Development](GUIDE.md#development)
-
-[Features](FEATURES.md) · [Apache 2.0](LICENSE)
