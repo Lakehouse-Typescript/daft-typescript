@@ -87,3 +87,8 @@ const transformed: Promise<{ count: number; upper: string | null }[]> = items
   .select("count", "upper")
   .collect();
 export { ids, names, transformed };
+
+void items.writeLance("items.lance", { mode: "append", batchSize: 32 });
+void items.writeLance("items.lance", { mode: "resume", key: "name" });
+// @ts-expect-error Replaying a source requires an identity column.
+void items.writeLance("items.lance", { mode: "resume" });

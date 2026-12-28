@@ -85,6 +85,7 @@ export {
   type ParquetSourceFactory,
   type ReadParquetOptions,
   type LanceReadOptions,
+  type WriteLanceOptions,
   type WriteCsvOptions,
   type WriteJsonOptions,
   type WriteParquetOptions,

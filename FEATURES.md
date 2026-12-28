@@ -32,6 +32,8 @@ Missing row fields and `undefined` become `null`. A predicate keeps rows that ev
 
 `groupBy(...keys).agg(...expressions)` and `agg(...expressions)` accept named reductions. Use `countRows()` for the full row count and `col("x").count()` for valid values. Grouped `count()` counts valid values in each non-key column. Other reductions include sum, product, min, max, mean, median, percentile, sample variance and standard deviation, distinct count, first and last, list and set collection, and custom `aggregate` callbacks. Lists preserve nulls and order. Sets retain distinct valid values. `stddev(ddof)` and `variance(ddof)` use a default correction of one.
 
+Numeric sums and means carry rounding remainders across batches. For example, `[1e16, 1, -1e16]` yields a sum of `1` and a mean of `1 / 3`. Variance and standard deviation use centered, scaled values. These reductions keep bounded state per group and use the same calculations in SQL and running windows.
+
 ```ts
 import { col, fromRows, lag, rowNumber } from "daft-typescript";
 
@@ -76,16 +78,43 @@ The execution defaults are 256 rows per batch and eight concurrent callbacks per
 
 Local readers accept individual paths, ordered path lists and globs. `file:` URLs are supported by the file helpers. File references and HTTP(S) downloads use a 128 MiB default byte cap and a 30-second timeout. Supply trusted paths and URLs. Applications can validate allowed locations before opening references.
 
-| Format  | Reading and writing                                                                                                                                                                                                                                                                               |
-| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Files   | `fromGlobPath` lists names, sizes and kinds. `readFiles` produces path and deferred file columns. `readBlobFiles` loads bytes. `readText` returns lines or whole files.                                                                                                                           |
-| CSV     | `readCsv` handles quoting, multiline values, headers, custom delimiters, null markers and optional scalar inference. `writeCsv` writes batches with an optional header.                                                                                                                           |
-| JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for an array document. JSON Lines infers fields from the first 100 rows. Supply `inferRows` or `columns` to control schema discovery. JSON output represents bigints as strings and byte arrays as base64.                |
-| Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. Timestamp values use integer ticks. Dates written through inference use UTC milliseconds.                                                                                                     |
+| Format  | Reading and writing                                                                                                                                                                                                                                                                                          |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Files   | `fromGlobPath` lists names, sizes and kinds. `readFiles` produces path and deferred file columns. `readBlobFiles` loads bytes. `readText` returns lines or whole files.                                                                                                                                      |
+| CSV     | `readCsv` handles quoting, multiline values, headers, custom delimiters, null markers and optional scalar inference. `writeCsv` writes batches with an optional header.                                                                                                                                      |
+| JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for an array document. JSON Lines infers fields from the first 100 rows. Supply `inferRows` or `columns` to control schema discovery. JSON output represents bigints as strings and byte arrays as base64.                           |
+| Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. Timestamp values use integer ticks. Dates written through inference use UTC milliseconds.                                                                                                                |
 | Parquet | `readParquet` accepts byte ranges, paths and lazy file listings with projection, filters and read limits. Timestamps retain ticks by default. Use `timestamps: "date"` for top-level Date values at millisecond resolution. `writeParquet` infers nested schemas or streams rows against an explicit schema. |
-| Lance   | `writeLance` creates a local dataset. Float32Array embeddings become fixed-size lists. Use `embeddings: { vec: 3 }` for ordinary number arrays. `readLance` scans fields or runs nearest-neighbor search by L2, cosine or dot product.                                                            |
+| Lance   | `writeLance` creates, appends or resumes a local dataset. Float32Array embeddings become fixed-size lists. Use `embeddings: { vec: 3 }` for ordinary number arrays. `readLance` scans fields or runs nearest-neighbor search by L2, cosine or dot product.                                                   |
 
 CSV, JSON, IPC and Parquet writes stage a temporary file alongside the destination. New paths are the default. Set `overwrite: true` for atomic replacement after a successful write. Encode large media to bytes or project features before persistence.
+
+### Resume a Lance write
+
+```ts
+import { fromRows } from "daft-typescript";
+
+const items = fromRows([
+  { id: "red", vec: new Float32Array([1, 0]) },
+  { id: "blue", vec: new Float32Array([0, 1]) },
+]);
+const options = { mode: "resume", key: "id", batchSize: 1024 } as const;
+await items.writeLance("colors.lance", options);
+const snapshot = await items.writeLance("colors.lance", options);
+console.log(snapshot.numRows); // 2n
+```
+
+The default `create` mode starts a new dataset. Choose `append` for fresh rows in an
+existing dataset. Both publish one version per nonempty batch. The first batch
+sets the Arrow schema. Supply `schema` for empty inputs or optional fields with
+initially missing values. Each successful batch stays visible after interruption.
+
+In `resume` mode, supply a stable string, bigint or safe integer key. The writer
+creates the dataset on first use. It checks each batch against the stored key
+column and keeps the first row for each ID. Only the current batch's keys need
+to stay in memory. Replaying a source runs its upstream transformations again.
+A concurrent commit can cause a version conflict. Retry the same input with
+`resume` to continue from the latest snapshot.
 
 ## Media and models
 

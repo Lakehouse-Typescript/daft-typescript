@@ -68,6 +68,7 @@ import {
   writeParquet,
   type WriteCsvOptions,
   type WriteJsonOptions,
+  type WriteLanceOptions,
   type WriteParquetOptions,
   type ArrowOptions,
 } from "./storage.js";
@@ -579,7 +580,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   writeParquet(path: string, options?: WriteParquetOptions) {
     return writeParquet(this, path, options);
   }
-  writeLance(path: string, options?: ArrowOptions) {
+  writeLance(path: string, options?: WriteLanceOptions) {
     return writeLance(this, path, options);
   }
   with_column(name: string, value: unknown) {
