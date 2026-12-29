@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { copyFile, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
@@ -58,8 +58,33 @@ try {
     "--noEmit",
     "consumer.ts",
   ]);
+  await writeFile(
+    join(dir, "documents.mjs"),
+    `
+import assert from "node:assert/strict";
+import { fromRows, decodeDocument } from "daft-typescript";
+
+assert.throws(() => import.meta.resolve("unpdf"), { code: "ERR_MODULE_NOT_FOUND" });
+const read = (data) => fromRows([{ data }]).select(decodeDocument("data")).collect();
+const [row] = await read("<p>Plain text</p>");
+assert.equal(row.data.text, "Plain text");
+await assert.rejects(read("%PDF-1.4"), /npm install unpdf/);
+`,
+  );
+  run(process.execPath, ["documents.mjs"]);
+  const pkg = JSON.parse(await readFile("package.json", "utf8"));
+  run("npm", [
+    "install",
+    "--offline",
+    "--no-audit",
+    "--no-fund",
+    "--ignore-scripts",
+    "unpdf@" + pkg.peerDependencies.unpdf,
+  ]);
+  await copyFile("test/pdf.test.mjs", join(dir, "pdf.test.mjs"));
+  run(process.execPath, ["--test", "pdf.test.mjs"]);
   console.log(
-    `Installed ${name} offline, compiled a strict TypeScript consumer and verified PNG → tensor → Lance search.`,
+    `Installed ${name} offline, compiled a strict TypeScript consumer, verified PNG → tensor → Lance search and tested the optional PDF reader.`,
   );
 } finally {
   await rm(dir, { recursive: true, force: true });

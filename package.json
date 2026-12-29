@@ -63,13 +63,13 @@
     "parquet-typescript": ">=0.3",
     "pgsql-ast-parser": ">=11",
     "pngjs": ">=7",
-    "pytorch-typescript": ">=0.1",
-    "unpdf": ">=1"
+    "pytorch-typescript": ">=0.1"
   },
   "peerDependencies": {
     "ffmpeg-typescript": ">=0.1",
     "imagemagick-typescript": ">=0.1",
-    "ray-typescript": ">=0.1"
+    "ray-typescript": ">=0.1",
+    "unpdf": ">=1"
   },
   "peerDependenciesMeta": {
     "ffmpeg-typescript": {
@@ -80,6 +80,9 @@
     },
     "ray-typescript": {
       "optional": true
+    },
+    "unpdf": {
+      "optional": true
     }
   },
   "devDependencies": {
@@ -88,6 +91,7 @@
     "@types/pngjs": ">=6",
     "prettier": ">=3",
     "ray-typescript": ">=0.1",
-    "typescript": ">=5.9"
+    "typescript": ">=5.9",
+    "unpdf": ">=1"
   }
 }

@@ -24,6 +24,11 @@ Ocean comes closest, followed by sky. To try text search, run `node examples/doc
 
 To use Daft in another project, install the archive created by `npm pack`.
 
+Daft reads text, Markdown and HTML with the base install. For PDF text and
+page extraction, run `npm install unpdf` alongside `daft-typescript`.
+`decodeDocument` loads the PDF reader when it sees a PDF or you select
+`{ format: "pdf" }`.
+
 ## Build a pipeline
 
 - [Group and filter sales](GUIDE.md#query-a-table) with typed expressions.

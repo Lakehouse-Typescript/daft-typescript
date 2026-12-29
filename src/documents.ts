@@ -77,7 +77,21 @@ export async function decodeDocumentValue(
           : "text");
   let pages: string[];
   if (format === "pdf") {
-    const { extractText, getDocumentProxy } = await import("unpdf");
+    const { extractText, getDocumentProxy } = await import("unpdf").catch(
+      (error: unknown) => {
+        if (
+          error instanceof Error &&
+          "code" in error &&
+          error.code === "ERR_MODULE_NOT_FOUND" &&
+          error.message.includes("'unpdf'")
+        ) {
+          throw new Error("For PDF extraction, run npm install unpdf", {
+            cause: error,
+          });
+        }
+        throw error;
+      },
+    );
     const doc = await getDocumentProxy(new Uint8Array(data));
     try {
       if (doc.numPages > integer(options.maxPages ?? 1000, "maxPages", 1))
