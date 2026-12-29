@@ -18,7 +18,7 @@ import {
   countRows,
   reduction,
   refs,
-  scopeOf,
+  coalesce,
   when,
 } from "./expr.js";
 import { SqlSum } from "./aggregate.js";
@@ -167,31 +167,6 @@ interface Bindings {
   aliases?: Map<string, Expr>;
 }
 
-function sqlCoalesce(args: Expr[]) {
-  const scope = scopeOf(args);
-  return new Expr(args[0].name, refs(args), scope, async (batch) => {
-    if (scope === "literal" || scope === "aggregate") {
-      for (const arg of args) {
-        const [value] = await batch.eval(arg);
-        if (value != null) return [value];
-      }
-      return [null];
-    }
-    // Evaluate a fallback only on the rows that still need it. The first
-    // vector belongs to the batch cache and may feed another expression.
-    const output = (await batch.vector(args[0])).slice();
-    let missing = output.flatMap((value, i) => (value == null ? [i] : []));
-    for (let i = 1; i < args.length && missing.length; i++) {
-      const values = await batch.subset(missing).vector(args[i]);
-      missing = missing.filter((index, j) => {
-        output[index] = values[j];
-        return values[j] == null;
-      });
-    }
-    return output;
-  });
-}
-
 const reductions = new Map<string, (x: Expr, distinct: boolean) => Expr>([
   [
     "count",
@@ -239,7 +214,7 @@ function call(node: ExprCall, bindings?: Bindings): Expr {
     return bindings?.aggregate(node, value) ?? value;
   }
   const args = node.args.map((arg) => expression(arg, bindings));
-  if (name === "coalesce" && args.length) return sqlCoalesce(args);
+  if (name === "coalesce" && args.length) return coalesce(...args);
   if (args.length !== 1) throw new Error(`Expected one argument to ${name}`);
   const x = args[0];
   switch (name) {
@@ -738,9 +713,6 @@ function rank(frame: DataFrame, node: SelectFromStatement, keys: Expr[]) {
     });
   const offset = node.limit?.offset && numberLiteral(node.limit.offset);
   const limit = node.limit?.limit && numberLiteral(node.limit.limit);
-  // Give the sort the page boundary so Top K only retains offset + limit rows.
-  if (keys.length && offset && limit && Number.isSafeInteger(offset + limit))
-    return frame.limit(offset + limit).offset(offset);
   if (offset != null) frame = frame.offset(offset);
   if (limit != null) frame = frame.limit(limit);
   return frame;

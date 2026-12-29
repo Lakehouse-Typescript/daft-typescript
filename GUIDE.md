@@ -1,6 +1,6 @@
 # Daft DataFrames for tables, files and media
 
-[Quick start](README.md) · [Parquet](#scan-parquet-from-object-storage) · [SQL results](#read-sql-results) · [Images](#prepare-image-batches) · [Development](#development)
+[Quick start](README.md) · [Parquet](#scan-parquet-from-object-storage) · [Arrow](#stream-arrow-batches) · [SQL results](#read-sql-results) · [Images](#prepare-image-batches) · [Development](#development)
 
 ## Query a table
 
@@ -47,6 +47,63 @@ console.log(await preview.toColumns()); // { id: [0, 1, 2] }
 `readJson` and `col("payload").str.json()` keep plain integer tokens outside JavaScript’s safe integer range as `bigint`, including nested values. The numeric keys `9007199254740992` and `9007199254740993` form separate groups. Quoted IDs stay strings. Safe integers, decimals and exponent notation use JavaScript numbers.
 
 Choose `{ largeIntegers: "string" }` for decimal text or `{ largeIntegers: "number" }` for the previous floating-point behavior. Both readers accept the same option. `writeJson` emits bigints as quoted decimal strings. For a consistent text key across exports, cast the ID column to `"string"` before joining. JSON files use UTF-8, with file and line diagnostics for malformed JSON Lines.
+
+## Stream Arrow batches
+
+Use `intoArrowBatches()` for typed record batches and `toArrowStream()` for a single Apache Arrow IPC stream. Each call starts a fresh execution when the consumer asks for data. The example below sends two orders through Arrow with one row per batch.
+
+```ts
+import { fromSource } from "daft-typescript";
+import { decimal, field, fixedSizeList, readIPCStream, schema } from "arrow-typescript";
+
+const orders = fromSource(async function* () {
+  yield { id: 9007199254740993n, amount: 12345678901234567890n, vec: [1, 0] };
+  yield { id: 9007199254740994n, amount: -100n, vec: [0, 1] };
+});
+const options = {
+  batchSize: 1,
+  schema: schema([
+    field("id", "int64", false),
+    field("amount", decimal(20, 4)),
+    field("vec", fixedSizeList("float32", 2, false)),
+  ]),
+};
+for await (const batch of readIPCStream(orders.toArrowStream(options))) {
+  console.log(batch.get(0)?.id);
+}
+// 9007199254740993n
+// 9007199254740994n
+```
+
+Decimal inputs use unscaled bigints, so `-100n` at scale 4 represents `-0.0100`. Timestamp fields take bigint ticks in the declared unit or JavaScript dates. Inferred dates use UTC milliseconds. An explicit IPC schema goes out before the source opens.
+
+For an empty result, `intoArrowBatches()` yields one zero-row batch so a writer can create the destination with the declared fields. `toArrowStream()` emits the schema and the end-of-stream marker.
+
+For inference, the first nonempty batch sets the fields. Supply a schema for columns that start with nulls or nested fields that appear later. Daft infers the width of `Float32Array` embeddings. Use `{ embeddings: { vec: 2 } }` with ordinary arrays as an alternative to a full schema.
+
+For a Lance storage adapter, `await createLanceDataset(storage, orders.intoArrowBatches(options))` writes the batches in one dataset version. For a matching table in `doris-typescript`, use `await db.streamLoad("orders", orders.toArrowStream(options), { format: "arrowstream" })`. The Doris HTTP endpoint accepts the same bytes with the `application/vnd.apache.arrow.stream` media type.
+
+Pass the stream directly to an upload. This example uses `opendal-typescript` with an in-memory store.
+
+```ts
+import { Operator } from "opendal-typescript";
+
+const store = Operator.fromUri("memory://");
+try {
+  await store.writeStream("orders.arrows", orders.toArrowStream(options), {
+    contentType: "application/vnd.apache.arrow.stream",
+  });
+  for await (const batch of readIPCStream(await store.reader("orders.arrows"))) {
+    console.log(batch.numRows);
+  }
+} finally {
+  await store.close();
+}
+```
+
+For local output, `await orders.writeArrow("orders.arrows", { ...options, format: "stream" })` publishes the stream atomically. The default `"file"` format writes a random-access Arrow IPC file. Both formats support `compression: "lz4"` or `"zstd"` and `dictionaryColumns` for repeated text.
+
+A byte chunk can carry part of a batch. Consumers control the pace of the stream. Breaking from a loop releases the upstream cursor. Pass the same `signal` to the DataFrame action and the upload to cancel them together.
 
 ## Scan Parquet from object storage
 
@@ -236,7 +293,7 @@ LIMIT 2
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `npm test`             | Build, strict consumer types, relational semantics, streaming, local HTTP, file formats, media, inference and Ray workers |
 | `npm run test:package` | Pack the library, install it offline in a temporary project, compile a consumer and run image search                      |
-| `npm run test:parity`  | Compare 31 queries per generated input with Python Daft, plus PNG tensors, Arrow IPC and Parquet                          |
+| `npm run test:parity`  | Compare 40 queries per generated input with Python Daft, plus PNG tensors, Arrow IPC and Parquet                          |
 | `npm run test:local`   | Exercise the sibling FFmpeg and ImageMagick TypeScript builds on MP4, FLAC and TIFF                                       |
 | `npm run bench`        | Check grouped totals and the top ten rows under a 96 MiB V8 old-space limit                                               |
 

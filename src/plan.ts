@@ -16,7 +16,7 @@ export interface Plan {
   label: string;
   names?: string[];
   parents: Plan[];
-  top?: (n: number) => Plan;
+  top?: (n: number) => Plan | undefined;
   run: (ctx: Context) => AsyncIterable<Batch>;
 }
 export type Source = (ctx: Context) => Iterable<Row> | AsyncIterable<Row>;
@@ -131,14 +131,16 @@ export function resolveColumns(
         [Symbol.asyncIterator]();
       try {
         const first = await input.next();
-        if (first.done) return;
-        const batch = first.value;
+        // An empty file listing may emit no batches. It still participates
+        // in schema alignment, including by-name unions with populated data.
+        const batch = first.done ? new Batch([], [], ctx) : first.value;
         const replay: Plan = {
           label: "Input",
           names: batch.names,
           parents: [],
           async *run() {
             yield batch;
+            if (first.done) return;
             while (true) {
               const next = await input.next();
               if (next.done) return;
@@ -156,8 +158,9 @@ export function resolveColumns(
 export function selectPlan(
   plan: Plan,
   expressions: Expr[],
-  extend = false,
+  mode: "select" | "extend" | "columns" = "select",
 ): Plan {
+  const extend = mode === "extend";
   unique(expressions.map((e) => e.name));
   const aggregate = expressions.some((e) => e.scope === "aggregate");
   if (
@@ -168,7 +171,8 @@ export function selectPlan(
     throw new Error("Use over() to project aggregates alongside rows");
   if (aggregate && !extend && expressions.every((e) => e.reducer))
     return aggregatePlan(plan, [], expressions);
-  const wildcard = (e: Expr) => e.name === "*" && e.refs.includes("*");
+  const wildcard = (e: Expr) =>
+    mode === "select" && e.name === "*" && e.refs.includes("*");
   const projectAll = expressions.some(wildcard);
   const outputs = expressions.map((e) => e.name);
   const resolve = (input: string[]) =>
@@ -197,10 +201,7 @@ export function selectPlan(
         for (const n of ctx.projection)
           if (!outputs.includes(n) && !required.includes(n)) required.push(n);
       }
-      const projection =
-        (passthrough && !ctx.projection) || !required.length
-          ? undefined
-          : required;
+      const projection = passthrough && !ctx.projection ? undefined : required;
       const scalar = aggregate && !extend;
       const global =
         scalar ||
@@ -233,10 +234,22 @@ export function selectPlan(
 export function slicePlan(plan: Plan, offset: number, limit?: number): Plan {
   integer(offset, "offset");
   if (limit != null) integer(limit, "limit");
-  if (plan.top && limit && offset === 0) return plan.top(limit);
+  if (plan.top && limit && offset === 0) {
+    const bounded = plan.top(limit);
+    if (bounded) return bounded;
+  }
   return {
     label: limit == null ? `Offset ${offset}` : `Limit ${limit}`,
     parents: [plan],
+    // Pass the page boundary through offsets to a bounded sort when possible.
+    top:
+      limit == null && plan.top
+        ? (n) => {
+            if (!Number.isSafeInteger(offset + n)) return;
+            const bounded = plan.top!(offset + n);
+            return bounded && slicePlan(bounded, offset);
+          }
+        : undefined,
     names: plan.names,
     async *run(ctx) {
       if (limit === 0 && plan.names) {
@@ -324,7 +337,7 @@ export function aggregatePlan(
       if (global) groups.set("", global);
       for await (const batch of parent.run({
         ...ctx,
-        projection: needed.length ? needed : undefined,
+        projection: needed,
       })) {
         const keyVectors = await batch.vectors(keys);
         const data = await batch.vectors(inputs);

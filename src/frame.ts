@@ -2,7 +2,6 @@ import {
   asColumns,
   bool,
   context,
-  field,
   integer,
   key,
   namesOf,
@@ -25,6 +24,7 @@ import {
   countRows,
   exprs,
   lit,
+  refs,
   type Column,
   type Selection,
 } from "./expr.js";
@@ -64,7 +64,10 @@ import {
   type PivotLabel,
 } from "./relational.js";
 import {
+  intoArrowBatches,
   toArrow,
+  toArrowStream,
+  writeArrow,
   writeCsv,
   writeJson,
   writeLance,
@@ -74,8 +77,11 @@ import {
   type WriteLanceOptions,
   type WriteParquetOptions,
   type ArrowOptions,
+  type ArrowStreamOptions,
+  type WriteArrowOptions,
 } from "./storage.js";
-import { reduce, type Reduction } from "./aggregate.js";
+import type { Reduction } from "./aggregate.js";
+import { inspectFields, profilePlan } from "./profile.js";
 import type { Table, RecordBatch } from "arrow-typescript";
 
 function expressions(items: readonly Selection[]) {
@@ -142,22 +148,16 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     const items = Object.entries(fields).map(([n, v]) =>
       (v instanceof Expr ? v : lit(v)).alias(n),
     );
-    return new DataFrame<Updated<T, F>>(selectPlan(this.plan, items, true));
+    return new DataFrame<Updated<T, F>>(selectPlan(this.plan, items, "extend"));
   }
   rename(mapping: Record<string, string>) {
     return new DataFrame(
-      transform(this.plan, "Rename", async (b, ctx) => {
-        requireColumns(b.names, Object.keys(mapping));
-        const names = unique(
-          b.names.map((n) => (Object.hasOwn(mapping, n) ? mapping[n] : n)),
+      resolveColumns(this.plan, "Rename", (input, names) => {
+        requireColumns(names, Object.keys(mapping));
+        const fields = names.map((n) =>
+          Object.hasOwn(mapping, n) ? col(n).alias(mapping[n]) : col(n),
         );
-        return new Batch(
-          names,
-          b.rows.map((r) =>
-            Object.fromEntries(b.names.map((n, i) => [names[i], r[n]])),
-          ),
-          ctx,
-        );
+        return { ...selectPlan(input, fields, "columns"), label: "Rename" };
       }),
     );
   }
@@ -166,15 +166,14 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   }
   exclude(...items: (string | readonly string[])[]) {
     const remove = items.flat();
+    const label = `Exclude [${remove.join(", ")}]`;
     return new DataFrame(
-      transform(this.plan, `Exclude [${remove.join(", ")}]`, async (b, ctx) => {
-        requireColumns(b.names, remove);
-        const names = b.names.filter((n) => !remove.includes(n));
-        return new Batch(
-          names,
-          b.rows.map((r) => project(r, names)),
-          ctx,
-        );
+      resolveColumns(this.plan, label, (input, names) => {
+        requireColumns(names, remove);
+        const fields = names
+          .filter((n) => !remove.includes(n))
+          .map((n) => col(n));
+        return { ...selectPlan(input, fields, "columns"), label };
       }),
     );
   }
@@ -213,15 +212,20 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     label: string,
   ) {
     return new DataFrame<T>(
-      transform(this.plan, label, async (b, ctx) => {
-        requireColumns(b.names, names);
-        const columns = names.length ? names : b.names;
-        return new Batch(
-          b.names,
-          b.rows.filter((row) => !columns.some((n) => test(row[n]))),
-          ctx,
-        );
-      }),
+      transform(
+        this.plan,
+        label,
+        async (b, ctx) => {
+          requireColumns(b.names, names);
+          const columns = names.length ? names : b.names;
+          return new Batch(
+            b.names,
+            b.rows.filter((row) => !columns.some((n) => test(row[n]))),
+            ctx,
+          );
+        },
+        { uses: names.length ? names : undefined, preservesNames: true },
+      ),
     );
   }
   dropNull(...names: string[]) {
@@ -257,7 +261,11 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
       names: parent.names,
       async *run(ctx) {
         const seen = new Set<string>();
-        const input = { ...ctx, projection: undefined };
+        const projection =
+          keys.length && ctx.projection
+            ? [...new Set([...ctx.projection, ...refs(keys)])]
+            : undefined;
+        const input = { ...ctx, projection };
         const source =
           global && !ctx.schemaOnly
             ? [await materialize(parent, input)]
@@ -495,79 +503,15 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     const b = await materialize(this.limit(0).plan);
     return [...b.names];
   }
-  async schema(): Promise<Field[]> {
-    const b = await materialize(this.plan);
-    return b.names.map((n) =>
-      field(
-        n,
-        b.rows.map((r) => r[n]),
-      ),
-    );
+  async schema(options?: ExecutionOptions): Promise<Field[]> {
+    const fields = await inspectFields(this.plan, context(options));
+    return fields.map((f) => f.finish());
   }
   describe() {
-    return new DataFrame(
-      transform(
-        this.plan,
-        "Describe",
-        async (b, ctx) => {
-          const rows = b.names.map((n) => ({
-            column_name: n,
-            type: field(
-              n,
-              b.rows.map((r) => r[n]),
-            ).type,
-          }));
-          return new Batch(["column_name", "type"], rows, ctx);
-        },
-        { global: true },
-      ),
-    );
+    return new DataFrame(profilePlan(this.plan, false));
   }
   summarize() {
-    return new DataFrame(
-      transform(
-        this.plan,
-        "Summarize",
-        async (b, ctx) => {
-          const rows = b.names.map((n) => {
-            const values = b.rows.map((row) => row[n]),
-              type = field(n, values).type;
-            const scalar = [
-              "bool",
-              "int",
-              "float",
-              "bigint",
-              "string",
-              "timestamp",
-            ].includes(type);
-            const count = values.filter((x) => x != null).length;
-            return {
-              column: n,
-              type,
-              min: scalar ? reduce(values, "min") : null,
-              max: scalar ? reduce(values, "max") : null,
-              count,
-              count_nulls: values.length - count,
-              count_distinct: scalar ? reduce(values, "countDistinct") : null,
-            };
-          });
-          return new Batch(
-            [
-              "column",
-              "type",
-              "min",
-              "max",
-              "count",
-              "count_nulls",
-              "count_distinct",
-            ],
-            rows,
-            ctx,
-          );
-        },
-        { global: true },
-      ),
-    );
+    return new DataFrame(profilePlan(this.plan, true));
   }
   async countRows(options?: ExecutionOptions) {
     let n = 0;
@@ -582,6 +526,15 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   }
   toArrow(options?: ArrowOptions) {
     return toArrow(this, options);
+  }
+  intoArrowBatches(options?: ArrowOptions & ExecutionOptions) {
+    return intoArrowBatches(this, options);
+  }
+  toArrowStream(options?: ArrowStreamOptions) {
+    return toArrowStream(this, options);
+  }
+  writeArrow(path: string, options?: WriteArrowOptions) {
+    return writeArrow(this, path, options);
   }
   writeCsv(path: string, options?: WriteCsvOptions) {
     return writeCsv(this, path, options);

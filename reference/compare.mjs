@@ -60,7 +60,24 @@ function plans({ data, other }) {
     t: other.k.map((_, i) => 2 * i),
     value: other.x,
   });
+  const leftKeys = d.select("k"),
+    rightKeys = r.select("k");
   const out = {
+    rolling: d.select(
+      "i",
+      x
+        .sum()
+        .over({ ...window, rows: [-1, 1] })
+        .alias("total"),
+    ),
+    union: leftKeys.union(rightKeys),
+    union_all: leftKeys.unionAll(rightKeys),
+    union_by_name: d.select("k", "x").unionByName(rightKeys),
+    union_all_by_name: d.select("k", "x").unionAllByName(rightKeys),
+    intersect: leftKeys.intersect(rightKeys),
+    intersect_all: leftKeys.intersectAll(rightKeys),
+    except_distinct: leftKeys.exceptDistinct(rightKeys),
+    except_all: leftKeys.exceptAll(rightKeys),
     vectors: vectors.select(
       col("a").embedding.cosineSimilarity(col("b")).alias("cos"),
       col("a").embedding.dot(col("b")).alias("dot"),

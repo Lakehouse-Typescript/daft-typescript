@@ -10,12 +10,14 @@
 | Supply a source   | `fromSource(ctx => iterable, columns)` accepts synchronous and asynchronous iterables. A source factory gives each execution a fresh iterator. |
 | Project columns   | `select`, `withColumn`, `withColumns`, `rename`, `exclude`, `drop`                                                                             |
 | Inspect a plan    | `explain`, `columnNames`, `schema`, `describe`, `summarize`, `head`, `show`                                                                    |
-| Consume results   | `collect`, `iterRows`, `intoBatches`, `toColumns`, `toArrow`, `countRows`                                                                      |
+| Consume results   | `collect`, `iterRows`, `intoBatches`, `toColumns`, `toArrow`, `intoArrowBatches`, `toArrowStream`, `countRows`                                 |
 | Reuse results     | `cache` shares an in-flight execution and retries after a failed execution.                                                                    |
 
 Use strings as column names in selections and grouping keys. Expression operands use ordinary JavaScript values as literals. Write `col("price").mul(col("units"))` to combine columns and `col("price").mul(2)` to scale a column. `lit(value)` constructs a literal expression. `withColumns` evaluates each field against the input frame. Chain two calls when the second expression depends on a newly created column.
 
 Missing row fields and `undefined` become `null`. A predicate keeps rows that evaluate to true. Comparisons propagate nulls, `eqNullSafe` matches two nulls, and `and` and `or` use three-valued logic. `when(condition, value).otherwise(fallback)` returns null for a null condition. SQL CASE evaluates a null condition as a fallthrough. `isNull`, `notNull`, `fillNull`, `coalesce`, `isNaN`, `fillNaN`, `dropNull` and `dropNaN` handle missing or floating-point values.
+
+`coalesce`, `fillNull`, `fillNaN` and `when` evaluate row callbacks and casts only where their results are needed. For example, `col("price").fillNull(col("backup").cast("int"))` parses the backup price for rows with a missing price. Window expressions keep their full partitions when used inside a branch.
 
 | Expression family | Examples                                                                                                                                                                |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -54,14 +56,14 @@ const history = readings.withColumns({
 console.log(await history.collect());
 ```
 
-Window bounds are inclusive offsets from the current row. A null bound extends to the corresponding partition edge. The default frame covers the whole partition. `rank`, `denseRank` and `lead` also accept `.over(w)`. Output rows keep their original order.
+Window bounds are inclusive offsets from the current row. A null bound extends to the corresponding partition edge. The default frame covers the whole partition. `rank`, `denseRank` and `lead` also accept `.over(w)`. Output rows keep their original order. Overlapping frames reuse input values, including results from a shared callback. For a three-row moving sum, use `col("value").sum().over({ ...w, rows: [-1, 1] })`.
 
 `distinct` and `dropDuplicates` keep the first input row for each key. For example, `readings.distinct("meter", lag("value").over(w))` keeps the first reading for each meter and previous value. Window and aggregate keys use the full input across batch boundaries. Ordinary column keys stream one batch at a time.
 
 | Combination                                        | Semantics                                                                                                                                                                                                                                         |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `join(right, { on, how })`                         | Inner, left, right, outer, semi, anti and cross joins. Use `leftOn` and `rightOn` for different key names. Shared keys coalesce. Conflicting right fields use `right.` or a supplied prefix or suffix. `nullEqualsNull` opts into matching nulls. |
-| `joinAsof(right, { on, by, strategy, tolerance })` | Match numbers, dates or [bigint ticks](GUIDE.md#match-events-by-timestamp) within each group. Backward picks the latest time at or before the event, forward picks the earliest at or after it, and nearest favors the later time on ties. |
+| `joinAsof(right, { on, by, strategy, tolerance })` | Match numbers, dates or [bigint ticks](GUIDE.md#match-events-by-timestamp) within each group. Backward picks the latest time at or before the event, forward picks the earliest at or after it, and nearest favors the later time on ties.        |
 | `concat`, `unionAll`, `union`                      | Concatenate like-named fields in the same order, with distinct output for union. `unionByName` and `unionAllByName` align names and fill gaps with nulls.                                                                                         |
 | `intersect`, `exceptDistinct`                      | Set intersection and difference. `intersectAll` and `exceptAll` preserve multiplicities.                                                                                                                                                          |
 | `explode`                                          | Expand one list or several equally sized lists. Empty and null lists yield a null row by default. Options include `indexColumn` and `ignoreEmptyAndNull`.                                                                                         |
@@ -87,7 +89,9 @@ The execution defaults are 256 rows per batch and eight concurrent callbacks per
 
 - Row projections, filters, limits and explosions consume batches. Column selection can prune unused work and push projected fields into Arrow, Parquet and Lance scans.
 - Direct sums, counts, means, extrema, products, variance and standard deviation keep running state per group. Exact distinct sets, median and list collection retain their values. Custom aggregate callbacks receive a materialized group.
-- Hash and as-of joins index the right input. `sort(...).limit(k)` uses a bounded heap for row keys. Pivots scan once and keep a reducer for each observed group and selected value. Full sorting, windows, set combinations, schema inspection, Arrow conversion and inferred Parquet writes materialize their inputs.
+- Unions read batches in input order. A by-name union discovers each unknown schema from its first batch. Distinct unions track emitted keys. Intersections and differences count right-side keys and stream the left side. `exceptDistinct` also tracks emitted keys.
+- `schema({ batchSize, concurrency, signal })` and `describe()` infer fields a batch at a time. `summarize()` also tracks distinct scalar keys for exact counts.
+- Hash and as-of joins index the right input. For row keys, `sort(...).offset(m).limit(k)` retains up to `m + k` candidates in a bounded heap. Pivots scan once and keep a reducer for each observed group and selected value. Full sorting, windows, `toArrow()`, Arrow file writes and inferred Parquet writes materialize their inputs.
 - `map` supports asynchronous one-to-one transformations. Expression `mapBatches` returns one result per eligible value. DataFrame `mapBatches` accepts a different output row count. Set `columns` for an explicit output schema. `udf` and `batchUdf` turn reusable functions into expression builders.
 - Expressions skip null inputs by default. Set `skipNulls: false` to pass them to a callback. `onError: "null"` isolates row failures for scalar calls and batch failures for batch calls.
 - `rayBatches(runtime, task)` sends batches to a registered Ray TypeScript worker module. The calling application owns the runtime. See [the worker example](examples/ray.mjs).
@@ -101,11 +105,13 @@ Local readers accept individual paths, ordered path lists and globs. `file:` URL
 | Files   | `fromGlobPath` lists names, sizes and kinds. `readFiles` produces path and deferred file columns. `readBlobFiles` loads bytes. `readText` returns lines or whole files.                                                                                                                                      |
 | CSV     | `readCsv` handles quoting, multiline values, headers, custom delimiters, null markers and optional scalar inference. `writeCsv` writes batches with an optional header.                                                                                                                                      |
 | JSON    | `readJson` and `writeJson` default to JSON Lines. Use `format: "array"` for arrays. JSON Lines infers fields from 100 rows by default. Supply `inferRows` or `columns` to control discovery. [Large integers](GUIDE.md#read-json-identifiers) read as bigints and write as strings. Bytes use base64.        |
-| Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. Timestamp values use integer ticks. Dates written through inference use UTC milliseconds.                                                                                                                |
+| Arrow   | `fromArrow`, `toArrow`, `readArrow` and `writeArrow` exchange record batches, tables and IPC files. [Stream batches](GUIDE.md#stream-arrow-batches) with `intoArrowBatches` or IPC bytes with `toArrowStream`. Dates default to UTC milliseconds.                                                            |
 | Parquet | `readParquet` accepts byte ranges, paths and lazy file listings with projection, filters and read limits. Timestamps retain ticks by default. Use `timestamps: "date"` for top-level Date values at millisecond resolution. `writeParquet` infers nested schemas or streams rows against an explicit schema. |
 | Lance   | `writeLance` creates, appends or resumes a local dataset. Float32Array embeddings become fixed-size lists. Use `embeddings: { vec: 3 }` for ordinary number arrays. `readLance` scans fields or runs nearest-neighbor search by L2, cosine or dot product.                                                   |
 
 CSV, JSON, IPC and Parquet writes stage a temporary file alongside the destination. New paths are the default. Set `overwrite: true` for atomic replacement after a successful write. Encode large media to bytes or project features before persistence.
+
+CSV scans use the first available header across empty files. They validate UTF-8 and accept UTF-16LE with a byte order mark. A one-column CSV uses `""` for an empty field so null rows survive a round trip. Use `nullValues: []` to read empty fields as strings. CSV and JSON writers accept `batchSize`. JSON encodes both Node buffers and `Uint8Array` views as base64, including values inside lists and structs.
 
 ### Resume a Lance write
 

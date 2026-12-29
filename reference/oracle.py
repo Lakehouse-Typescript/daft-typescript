@@ -24,7 +24,17 @@ def run(case):
     })
     a, b = col("a").cast(dtype), col("b").cast(dtype)
     times = daft.from_pydict({"k": other["k"], "t": [2 * i for i in range(len(other["k"]))], "value": other["x"]})
+    left_keys, right_keys = df.select("k"), right.select("k")
     results = {
+        "rolling": df.select("i", x.sum().over(window.rows_between(-1, 1)).alias("total")),
+        "union": left_keys.union(right_keys),
+        "union_all": left_keys.union_all(right_keys),
+        "union_by_name": df.select("k", "x").union_by_name(right_keys),
+        "union_all_by_name": df.select("k", "x").union_all_by_name(right_keys),
+        "intersect": left_keys.intersect(right_keys),
+        "intersect_all": left_keys.intersect_all(right_keys),
+        "except_distinct": left_keys.except_distinct(right_keys),
+        "except_all": left_keys.except_all(right_keys),
         "vectors": vectors.select(f.cosine_similarity(a, b).alias("cos"), f.dot_product(a, b).alias("dot"), f.euclidean_distance(a, b).alias("l2")),
         "window": df.select("i", f.row_number().over(window).alias("rn"), f.lag(x).over(window).alias("prev"), x.sum().over(window).alias("total")),
         "top": df.sort(["k", "x", "i"], desc=[True, False, False]).limit(4),

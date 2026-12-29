@@ -1,31 +1,34 @@
-# Daft TypeScript — Multimodal DataFrames and vector search
+# Daft TypeScript
 
-Process tables, images, text, audio and video with lazy DataFrames in Node.js. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/). Build a query in TypeScript, run it in batches and search the resulting embeddings.
+Work with tables, images, text, audio and video in the same lazy DataFrame. Define the pipeline in TypeScript, run it in batches on Node.js and search the vectors it produces. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/).
 
 Node.js 22.15+ · [Quick start](#quick-start) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
-From the checkout, run the [image search example](examples/search.mjs).
+Which two colors are closest to pure blue? Run the [image search example](examples/search.mjs) from the repository root to compare ocean, sky and brick.
 
 ```sh
 npm ci
 npm run demo
 ```
 
-The demo creates three small PNGs in a temporary directory. A PyTorch batch computes mean RGB values, then Lance stores the vectors. Searching for pure blue returns the two nearest colors with their cosine similarity scores.
+The demo creates three tiny PNGs in a temporary directory. PyTorch averages the red, green and blue channels of each image. Daft stores those RGB vectors in Lance, then ranks the two closest matches by cosine similarity.
 
 ```text
 ocean 0.940
 sky 0.763
 ```
 
-Run `node examples/documents.mjs` for text or `node examples/ray.mjs` for worker execution. To use Daft in a separate project, install the archive produced by `npm pack`.
+Ocean comes closest, followed by sky. To try text search, run `node examples/documents.mjs`. To run a pipeline on workers, try `node examples/ray.mjs`.
+
+To use Daft in another project, install the archive created by `npm pack`.
 
 ## Build a pipeline
 
 - [Group and filter sales](GUIDE.md#query-a-table) with typed expressions.
 - [Preview a Parquet dataset](GUIDE.md#preview-a-partitioned-dataset) from object storage.
+- [Stream Arrow batches](GUIDE.md#stream-arrow-batches) to storage or a query engine.
 - [Prepare image batches](GUIDE.md#prepare-image-batches) for a model.
 
 [DataFrame guide](GUIDE.md) · [Examples](examples) · [Development](GUIDE.md#development)

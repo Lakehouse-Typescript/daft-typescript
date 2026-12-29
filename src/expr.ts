@@ -68,8 +68,20 @@ export class Batch {
     readonly rows: Row[],
     readonly ctx: Context,
   ) {}
+  private cached(expr: Expr): Promise<unknown[]> | undefined {
+    const own = this.cache.get(expr);
+    if (own || !(this instanceof SelectedBatch)) return own;
+    // Reuse values already requested by a predicate or a sibling projection.
+    const parent = this.source.cached(expr);
+    if (!parent || expr.scope === "literal") return parent;
+    const selected = parent.then((values) =>
+      this.indices.map((i) => values[i]),
+    );
+    this.cache.set(expr, selected);
+    return selected;
+  }
   eval(expr: Expr): Promise<unknown[]> {
-    const cached = this.cache.get(expr);
+    const cached = this.cached(expr);
     if (cached) return cached;
     this.ctx.signal?.throwIfAborted();
     requireColumns(this.names, expr.refs);
@@ -92,6 +104,32 @@ export class Batch {
       indices.map((i) => this.rows[i]),
       this.ctx,
     );
+  }
+}
+
+// A window reorders and slices rows. Evaluate row inputs in the original
+// batch so overlapping frames and separate windows share the same values.
+class WindowBatch extends Batch {
+  constructor(
+    private readonly source: Batch,
+    private readonly indices: number[],
+  ) {
+    super(
+      source.names,
+      indices.map((i) => source.rows[i]),
+      source.ctx,
+    );
+  }
+
+  override async eval(expr: Expr): Promise<unknown[]> {
+    if (expr.scope === "literal") return this.source.eval(expr);
+    if (expr.scope !== "row") return super.eval(expr);
+    const values = await this.source.eval(expr);
+    return this.indices.map((i) => values[i]);
+  }
+
+  frame(start: number, end: number) {
+    return new WindowBatch(this.source, this.indices.slice(start, end));
   }
 }
 
@@ -149,7 +187,7 @@ function castValue(x: unknown, type: CastType): unknown {
     case "string":
     case "utf8":
       return x instanceof Uint8Array
-        ? new TextDecoder("utf8", { fatal: true }).decode(x)
+        ? new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(x)
         : String(x);
     case "binary":
       return x instanceof Uint8Array
@@ -500,11 +538,7 @@ export class Expr<T = unknown> {
     return coalesce(this, x);
   }
   fillNaN(x: unknown) {
-    return combine(
-      [this, literal(x)],
-      (a, b) => (Number.isNaN(a) ? b : a),
-      false,
-    );
+    return fallback([this, literal(x)], Number.isNaN);
   }
   ifElse(yes: unknown, no: unknown) {
     return conditional(this, yes, no);
@@ -593,36 +627,45 @@ export class Expr<T = unknown> {
       throw new Error("over() requires an aggregate");
     const bounds = spec.rows;
     if (
-      bounds &&
-      (bounds.some((x) => x != null && !Number.isSafeInteger(x)) ||
+      bounds !== undefined &&
+      (!Array.isArray(bounds) ||
+        bounds.length !== 2 ||
+        ![bounds[0], bounds[1]].every(
+          (x) => x === null || Number.isSafeInteger(x),
+        ) ||
         (bounds[0] ?? -Infinity) > (bounds[1] ?? Infinity))
     )
       throw new RangeError("Invalid window bounds");
     return windowExpr(this.name, this.refs, spec, async (b) => {
-      if (!bounds) return b.vector(this);
-      if (
-        bounds[0] === null &&
-        bounds[1] === 0 &&
-        this.reducer &&
-        !["list", "set", "median"].includes(this.reducer.op)
-      ) {
-        const { input } = this.reducer;
-        const state = createAccumulator(this.reducer);
-        return (await b.vector(input)).map((x) => {
-          state.add(x);
-          return state.finish();
-        });
-      }
+      if (!bounds || (bounds[0] === null && bounds[1] === null))
+        return b.vector(this);
+      const [lower, upper] = bounds;
+      const n = b.rows.length;
+      const reducer = this.reducer;
+      const values = reducer && (await b.vector(reducer.input));
+      // Growing frames append each input once. Lists need independent snapshots.
+      const running =
+        lower === null &&
+        reducer &&
+        reducer.op !== "list" &&
+        reducer.op !== "median"
+          ? createAccumulator(reducer)
+          : undefined;
+      let cursor = 0;
       const result: unknown[] = [];
-      for (let i = 0; i < b.rows.length; i++) {
-        const start = bounds[0] == null ? 0 : Math.max(0, i + bounds[0]);
+      for (let i = 0; i < n; i++) {
+        b.ctx.signal?.throwIfAborted();
+        const start = lower === null ? 0 : Math.max(0, i + lower);
         const end =
-          bounds[1] == null ? b.rows.length : Math.max(0, i + bounds[1] + 1);
-        result.push(
-          (
-            await new Batch(b.names, b.rows.slice(start, end), b.ctx).eval(this)
-          )[0],
-        );
+          upper === null ? n : Math.min(n, Math.max(0, i + upper + 1));
+        if (reducer && values) {
+          const state = running ?? createAccumulator(reducer);
+          if (!running) cursor = start;
+          while (cursor < end) state.add(values[cursor++]);
+          result.push(state.finish());
+        } else {
+          result.push((await b.frame(start, end).eval(this))[0]);
+        }
       }
       return result;
     });
@@ -740,11 +783,54 @@ export function countRows() {
   return lit(1).reduce("countAll").alias("count") as Expr<number>;
 }
 export function coalesce(...args: unknown[]) {
-  return combine(
-    args.map(literal),
-    (...v) => v.find((x) => x != null) ?? null,
-    false,
-  );
+  return args.length
+    ? fallback(args.map(literal), (v) => v == null)
+    : lit(null);
+}
+
+// Branches select rows before evaluating fallible casts and callbacks.
+// Only the window itself needs the complete input to resolve positions.
+class SelectedBatch extends Batch {
+  constructor(
+    readonly source: Batch,
+    readonly indices: number[],
+  ) {
+    super(
+      source.names,
+      indices.map((i) => source.rows[i]),
+      source.ctx,
+    );
+  }
+}
+
+function selectedValues(batch: Batch, expr: Expr, indices: number[]) {
+  const selected =
+    indices.length === batch.rows.length
+      ? batch
+      : new SelectedBatch(batch, indices);
+  return selected.vector(expr);
+}
+
+function fallback(args: Expr[], missing: (value: unknown) => boolean): Expr {
+  const scope = scopeOf(args);
+  return new Expr(args[0].name, refs(args), scope, async (batch) => {
+    if (scope === "literal" || scope === "aggregate") {
+      let values = await batch.eval(args[0]);
+      for (let i = 1; i < args.length && missing(values[0]); i++)
+        values = await batch.eval(args[i]);
+      return values;
+    }
+    const output = (await batch.vector(args[0])).slice();
+    let pending = output.flatMap((value, i) => (missing(value) ? [i] : []));
+    for (let i = 1; i < args.length && pending.length; i++) {
+      const values = await selectedValues(batch, args[i], pending);
+      pending = pending.filter((index, j) => {
+        output[index] = values[j];
+        return missing(values[j]);
+      });
+    }
+    return output;
+  });
 }
 export function struct(fields: Record<string, unknown>) {
   const names = Object.keys(fields);
@@ -774,13 +860,6 @@ function conditional(condition: Expr, then: unknown, otherwise: unknown): Expr {
       const [test] = await batch.eval(condition);
       return test == null ? [null] : batch.eval(bool(test) ? yes : no);
     });
-  if (scope === "window")
-    return combine(
-      inputs,
-      (c, a, b) => (c == null ? null : bool(c) ? a : b),
-      false,
-      yes.name,
-    );
   // Evaluate branches only for the rows that selected them, including fallible UDFs.
   return new Expr(yes.name, refs(inputs), scope, async (b) => {
     const mask = await b.vector(condition),
@@ -791,7 +870,7 @@ function conditional(condition: Expr, then: unknown, otherwise: unknown): Expr {
     ] as const) {
       const indices = mask.flatMap((v, i) => (bool(v) === match ? [i] : []));
       if (!indices.length) continue;
-      const values = await b.subset(indices).vector(expr);
+      const values = await selectedValues(b, expr, indices);
       indices.forEach((idx, i) => {
         out[idx] = values[i];
       });
@@ -823,7 +902,7 @@ function windowExpr<T>(
   columns: string[],
   spec: WindowSpec,
   fn: (
-    b: Batch,
+    b: WindowBatch,
     compare: (a: number, b: number) => number,
   ) => Promise<unknown[]>,
 ): Expr<T> {
@@ -835,11 +914,15 @@ function windowExpr<T>(
     )
   )
     throw new Error("Window keys require row expressions");
-  return new Expr<T>(
+  const window: Expr<T> = new Expr<T>(
     name,
     [...columns, ...refs([...groups, ...orders])],
     "window",
-    async (b) => {
+    async (b): Promise<unknown[]> => {
+      if (b instanceof SelectedBatch) {
+        const values = await b.source.eval(window);
+        return b.indices.map((i) => values[i]);
+      }
       const keys = await b.vectors(groups),
         cmp = ordering(await b.vectors(orders), spec);
       const partitions = new Map<string, number[]>();
@@ -851,7 +934,9 @@ function windowExpr<T>(
       const output = new Array<unknown>(b.rows.length);
       for (const ids of partitions.values()) {
         ids.sort(cmp);
-        const values = await fn(b.subset(ids), (i, j) => cmp(ids[i], ids[j]));
+        const values = await fn(new WindowBatch(b, ids), (i, j) =>
+          cmp(ids[i], ids[j]),
+        );
         ids.forEach((id, i) => {
           output[id] = values[i];
         });
@@ -859,6 +944,7 @@ function windowExpr<T>(
       return output;
     },
   );
+  return window;
 }
 function ranked(kind: "row_number" | "rank" | "dense_rank") {
   return {

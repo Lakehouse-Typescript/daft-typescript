@@ -7,6 +7,7 @@ import {
   type PivotLabel,
   type ImageCodec,
   type DataFrame,
+  type ArrowStreamOptions,
   col,
   fromColumns,
   fromRows,
@@ -21,6 +22,7 @@ import {
   rowNumber,
 } from "daft-typescript";
 
+import type { RecordBatch } from "arrow-typescript";
 import type { Tensor } from "pytorch-typescript";
 const items = fromColumns({ name: ["a", "b"], count: new Int32Array([1, 2]) });
 const n: Expr<number> = col<number>("count").map((x) => x + 1);
@@ -93,6 +95,9 @@ const transformed: Promise<{ count: number; upper: string | null }[]> = items
   .collect();
 export { ids, names, transformed };
 
+void items.writeCsv("items.csv", { batchSize: 32 });
+void items.writeJson("items.jsonl", { batchSize: 32 });
+
 void items.writeLance("items.lance", { mode: "append", batchSize: 32 });
 void items.writeLance("items.lance", { mode: "resume", key: "name" });
 // @ts-expect-error Replaying a source requires an identity column.
@@ -106,3 +111,15 @@ const pivotLabels = [
 void typed.pivot("id", "label", "id", "sum", pivotLabels);
 // @ts-expect-error A typed pivot value also needs an output name.
 void typed.pivot("id", "label", "id", "sum", [{ value: null }]);
+
+const streamOptions: ArrowStreamOptions = {
+  batchSize: 64,
+  compression: "lz4",
+  dictionaryColumns: ["name"],
+};
+const chunks: AsyncIterable<Uint8Array> = items.toArrowStream(streamOptions);
+const batches: AsyncIterable<RecordBatch> = items.intoArrowBatches({
+  batchSize: 32,
+});
+void items.writeArrow("items.arrows", { ...streamOptions, format: "stream" });
+export { chunks, batches };

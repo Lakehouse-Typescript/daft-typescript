@@ -14,6 +14,7 @@ import {
   aggregatePlan,
   batches,
   materialize,
+  resolveColumns,
   transform,
   type Plan,
 } from "./plan.js";
@@ -400,64 +401,80 @@ export type SetOp =
   | "except"
   | "exceptAll";
 export function setPlan(a: Plan, b: Plan, op: SetOp, byName = false): Plan {
-  // With matching schemas a preview can stop before the second source opens.
-  if (
-    (op === "concat" || op === "unionAll") &&
-    a.names &&
-    b.names &&
-    key(a.names) === key(b.names)
-  ) {
-    return {
-      label: op,
-      parents: [a, b],
-      names: a.names,
-      async *run(ctx) {
-        const input = { ...ctx, projection: undefined };
-        yield* a.run(input);
-        yield* b.run(input);
-      },
-    };
-  }
-  return {
-    label: op,
-    parents: [a, b],
-    async *run(ctx) {
-      const input = { ...ctx, projection: undefined };
-      const left = await materialize(a, input),
-        right = await materialize(b, input);
+  // Resolve each unknown schema from its first batch and replay that batch
+  // in the same execution. Known schemas need no reads for a preview.
+  const plan = resolveColumns(a, op, (left, leftNames) =>
+    resolveColumns(b, op, (right, rightNames) => {
+      const same = key(leftNames) === key(rightNames);
       const names = byName
-        ? [...new Set([...left.names, ...right.names])]
-        : left.names;
-      if (!byName && key(left.names) !== key(right.names))
-        throw new Error("Expected identical column names and order");
-      const l = left.rows.map((r) => project(r, names)),
-        r = right.rows.map((r) => project(r, names));
-      if (op === "concat" || op === "unionAll") {
-        yield* batches([...l, ...r], ctx, names);
-        return;
-      }
-      const seen = new Set<string>(),
-        counts = new Map<string, number>();
-      if (op !== "union")
-        for (const row of r) {
-          const k = key(row);
-          counts.set(k, (counts.get(k) ?? 0) + 1);
-        }
-      const all = op.endsWith("All");
-      const rows = (op === "union" ? [...l, ...r] : l).filter((row) => {
-        const k = key(row);
-        if (!all) {
-          if (seen.has(k)) return false;
-          seen.add(k);
-        }
-        if (op === "union") return true;
-        const n = counts.get(k) ?? 0;
-        if (n > 0) counts.set(k, n - 1);
-        return op.startsWith("intersect") ? n > 0 : n === 0;
-      });
-      yield* batches(rows, ctx, names);
-    },
-  };
+        ? [...new Set([...leftNames, ...rightNames])]
+        : leftNames;
+      return {
+        label: op,
+        names: same || byName ? names : undefined,
+        parents: [left, right],
+        async *run(ctx) {
+          if (!same && !byName)
+            throw new Error("Expected identical column names and order");
+          if (ctx.schemaOnly) {
+            yield new Batch(names, [], ctx);
+            return;
+          }
+          const input = { ...ctx, projection: undefined };
+          if (op === "concat" || op === "unionAll" || op === "union") {
+            const seen = op === "union" ? new Set<string>() : undefined;
+            for (const parent of [left, right]) {
+              for await (const batch of parent.run(input)) {
+                let rows = same
+                  ? batch.rows
+                  : batch.rows.map((row) => project(row, names));
+                if (seen)
+                  rows = rows.filter((row) => {
+                    const id = key(row);
+                    if (seen.has(id)) return false;
+                    seen.add(id);
+                    return true;
+                  });
+                yield new Batch(names, rows, ctx);
+              }
+            }
+            return;
+          }
+
+          const intersect = op === "intersect" || op === "intersectAll";
+          const all = op === "intersectAll" || op === "exceptAll";
+          const counts = new Map<string, number>();
+          for await (const batch of right.run(input)) {
+            for (const row of batch.rows) {
+              const id = key(row);
+              counts.set(id, all ? (counts.get(id) ?? 0) + 1 : 1);
+            }
+          }
+          if (intersect && !counts.size) {
+            yield new Batch(names, [], ctx);
+            return;
+          }
+          for await (const batch of left.run(input)) {
+            const rows = batch.rows.filter((row) => {
+              const id = key(row);
+              const count = counts.get(id) ?? 0;
+              if (count) {
+                if (count > 1) counts.set(id, count - 1);
+                else if (intersect || all) counts.delete(id);
+              } else if (!intersect && !all) {
+                // EXCEPT DISTINCT also excludes previously emitted left keys.
+                counts.set(id, 1);
+              }
+              return intersect ? count > 0 : count === 0;
+            });
+            yield new Batch(names, rows, ctx);
+            if (intersect && !counts.size) return;
+          }
+        },
+      };
+    }),
+  );
+  return { ...plan, parents: [a, b] };
 }
 
 export function samplePlan(plan: Plan, fraction: number, seed: number) {

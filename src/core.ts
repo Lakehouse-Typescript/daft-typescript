@@ -342,29 +342,57 @@ export function inferType(value: unknown): DType {
     return kind;
   return "struct";
 }
-export function field(name: string, values: unknown[]): Field {
-  const types = new Set(values.map(inferType));
-  const nullable = types.delete("null") || values.length === 0;
-  if (types.has("float")) types.delete("int");
-  const type = types.size > 1 ? "mixed" : ([...types][0] ?? "null");
-  const shapes = new Set<string>();
-  if (type === "embedding" || type === "tensor" || type === "image") {
-    for (const x of values)
-      if (x != null)
-        shapes.add(
-          JSON.stringify(
-            x instanceof Tensor
-              ? x.shape
-              : type === "image"
-                ? [(x as Row).height, (x as Row).width, 4]
-                : [(x as Float32Array).length],
-          ),
-        );
+export class FieldInference {
+  type: DType = "null";
+  private nullable = false;
+  private shape?: number[] | null;
+
+  constructor(readonly name: string) {}
+
+  add(value: unknown) {
+    if (value == null) {
+      this.nullable = true;
+      return;
+    }
+    if (this.type === "mixed") return;
+    const type = inferType(value);
+    if (this.type === "null") this.type = type;
+    else if (this.type !== type) {
+      this.type =
+        (this.type === "int" && type === "float") ||
+        (this.type === "float" && type === "int")
+          ? "float"
+          : "mixed";
+      this.shape = null;
+    }
+    if (this.shape === null) return;
+    let shape: readonly number[];
+    if (value instanceof Tensor) shape = value.shape;
+    else if (type === "image") {
+      const { height, width } = value as { height: number; width: number };
+      shape = [height, width, 4];
+    } else if (type === "embedding") shape = [(value as Float32Array).length];
+    else return;
+    if (!this.shape) this.shape = [...shape];
+    else if (
+      this.shape.length !== shape.length ||
+      shape.some((n, i) => n !== this.shape![i])
+    )
+      this.shape = null;
   }
-  return {
-    name,
-    type,
-    nullable,
-    ...(shapes.size === 1 ? { shape: JSON.parse([...shapes][0]) } : {}),
-  };
+
+  finish(): Field {
+    return {
+      name: this.name,
+      type: this.type,
+      nullable: this.nullable || this.type === "null",
+      ...(this.shape ? { shape: this.shape } : {}),
+    };
+  }
+}
+
+export function field(name: string, values: unknown[]): Field {
+  const state = new FieldInference(name);
+  for (const value of values) state.add(value);
+  return state.finish();
 }

@@ -107,23 +107,54 @@ function parseValue(s: string, options: CsvOptions): unknown {
   }
   return s;
 }
+// csv-parse otherwise replaces malformed bytes with U+FFFD, merging distinct
+// keys. Decode across chunk boundaries and consume a BOM only at file start.
+async function* csvText(input: Readable, name: string) {
+  let decoder: TextDecoder | undefined;
+  let prefix: Uint8Array | undefined;
+  function decode(bytes?: Uint8Array) {
+    try {
+      return decoder!.decode(bytes, { stream: bytes !== undefined });
+    } catch (cause) {
+      const encoding = decoder!.encoding.toUpperCase();
+      throw new SyntaxError(`Invalid ${encoding} in ${name}`, { cause });
+    }
+  }
+  for await (let bytes of input as AsyncIterable<Uint8Array>) {
+    if (!bytes.length) continue;
+    if (!decoder) {
+      if (prefix) bytes = Buffer.concat([prefix, bytes]);
+      if (bytes.length === 1 && bytes[0] === 0xff) {
+        prefix = bytes;
+        continue;
+      }
+      const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe;
+      decoder = new TextDecoder(utf16 ? "utf-16le" : "utf-8", { fatal: true });
+    }
+    const text = decode(bytes);
+    if (text) yield text;
+  }
+  if (!decoder && prefix) throw new SyntaxError(`Invalid UTF-8 in ${name}`);
+  if (decoder) decode();
+}
+
 export function readCsv(path: Paths, options: CsvOptions = {}) {
   return new DataFrame({
     label: "CSV scan",
     parents: [],
     async *run(ctx) {
       let names = options.columns && unique(options.columns);
+      let sent = false;
       for await (const name of paths(path)) {
         const input = source(name, ctx.signal);
+        const text = Readable.from(csvText(input, name));
         const parser = parse({
           delimiter: options.delimiter ?? ",",
-          bom: true,
           skip_empty_lines: true,
         });
-        input.on("error", (err) => parser.destroy(err)).pipe(parser);
+        text.on("error", (err) => parser.destroy(err)).pipe(parser);
         let first = true,
-          buffer: Row[] = [],
-          sent = false;
+          buffer: Row[] = [];
         try {
           for await (const record of parser as AsyncIterable<string[]>) {
             if (first) {
@@ -152,12 +183,17 @@ export function readCsv(path: Paths, options: CsvOptions = {}) {
               buffer = [];
             }
           }
-          if (buffer.length || !sent) yield new Batch(names ?? [], buffer, ctx);
+          if (buffer.length || (!sent && names)) {
+            yield new Batch(names!, buffer, ctx);
+            sent = true;
+          }
         } finally {
           parser.destroy();
+          text.destroy();
           input.destroy();
         }
       }
+      if (!sent) yield new Batch(names ?? [], [], ctx);
     },
   });
 }
