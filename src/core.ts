@@ -120,6 +120,15 @@ export function bool(value: unknown): boolean | null {
   throw new TypeError("Expected a boolean predicate");
 }
 
+function isStruct(value: unknown): value is Row {
+  return (
+    value != null &&
+    typeof value === "object" &&
+    (Object.getPrototypeOf(value) === Object.prototype ||
+      Object.getPrototypeOf(value) === null)
+  );
+}
+
 // Type tags and length-delimited containers keep composite keys unambiguous.
 export function key(value: unknown): string {
   if (value == null) return "null";
@@ -133,16 +142,12 @@ export function key(value: unknown): string {
   if (value instanceof Tensor) return "T" + key(value.toArray());
   if (Array.isArray(value) || ArrayBuffer.isView(value))
     return "[" + Array.from(listValue(value), key).join(",") + "]";
-  if (
-    typeof value === "object" &&
-    (Object.getPrototypeOf(value) === Object.prototype ||
-      Object.getPrototypeOf(value) === null)
-  ) {
+  if (isStruct(value)) {
     return (
       "{" +
       Object.keys(value)
         .sort()
-        .map((k) => key(k) + ":" + key((value as Row)[k]))
+        .map((k) => key(k) + ":" + key(value[k]))
         .join(",") +
       "}"
     );
@@ -156,34 +161,69 @@ export function equal(a: unknown, b: unknown): boolean {
     (Number.isNaN(a) && Number.isNaN(b))
   );
 }
-export function compare(a: unknown, b: unknown): number {
-  if (equal(a, b)) return 0;
-  if (a == null || Number.isNaN(a)) return 1;
-  if (b == null || Number.isNaN(b)) return -1;
-  // A sorted column can cross the safe integer boundary. Relational
-  // comparisons preserve all bigint bits even when the other side is a number.
-  if (
-    (typeof a === "bigint" && typeof b === "number") ||
-    (typeof b === "bigint" && typeof a === "number")
-  )
-    return a < b ? -1 : a > b ? 1 : 0;
-  if (typeof a !== typeof b)
-    throw new TypeError("Cannot order values of different types");
-  if (typeof a === "string" && typeof b === "string") {
-    // UTF-8 binary order follows code points. Comparing UTF-16 code units
-    // places supplementary characters ahead of U+E000 through U+FFFF.
-    const end = Math.min(a.length, b.length);
-    for (let i = 0; i < end;) {
-      const left = a.codePointAt(i)!;
-      const right = b.codePointAt(i)!;
-      if (left !== right) return left < right ? -1 : 1;
-      i += left > 0xffff ? 2 : 1;
-    }
-    return a.length < b.length ? -1 : 1;
+// UTF-8 binary order follows code points, including supplementary characters.
+function compareText(a: string, b: string): number {
+  const end = Math.min(a.length, b.length);
+  for (let i = 0; i < end;) {
+    const left = a.codePointAt(i)!;
+    const right = b.codePointAt(i)!;
+    if (left !== right) return left < right ? -1 : 1;
+    i += left > 0xffff ? 2 : 1;
   }
-  if (typeof a === "object" && !(a instanceof Date))
-    return key(a) < key(b) ? -1 : 1;
-  return a < b ? -1 : 1;
+  return a.length - b.length;
+}
+
+function isList(value: unknown): value is ArrayLike<unknown> {
+  return (
+    Array.isArray(value) ||
+    (ArrayBuffer.isView(value) &&
+      !(value instanceof DataView) &&
+      !(value instanceof Uint8Array))
+  );
+}
+
+// Hash keys encode identity. Ordering compares the original values so that
+// numeric magnitude, binary prefixes and nested nulls survive each level.
+export function compare(a: unknown, b: unknown): number {
+  if (a === b) return 0;
+  if (a == null || b == null) return Number(a == null) - Number(b == null);
+  if (
+    (typeof a === "number" || typeof a === "bigint") &&
+    (typeof b === "number" || typeof b === "bigint")
+  ) {
+    // Relational operators preserve bigint precision across the safe integer boundary.
+    if (a < b) return -1;
+    if (a > b) return 1;
+    return Number(Number.isNaN(a)) - Number(Number.isNaN(b));
+  }
+  if (typeof a === "boolean" && typeof b === "boolean") return a ? 1 : -1;
+  if (typeof a === "string" && typeof b === "string") return compareText(a, b);
+  if (a instanceof Date && b instanceof Date)
+    return compare(a.getTime(), b.getTime());
+  if (a instanceof Uint8Array && b instanceof Uint8Array)
+    return Buffer.compare(a, b);
+  if (a instanceof Tensor && b instanceof Tensor)
+    return a.ndim - b.ndim || compare(a.toArray(), b.toArray());
+  if (isList(a) && isList(b)) {
+    const end = Math.min(a.length, b.length);
+    for (let i = 0; i < end; i++) {
+      const order = compare(a[i], b[i]);
+      if (order) return order;
+    }
+    return a.length - b.length;
+  }
+  if (isStruct(a) && isStruct(b)) {
+    const left = Object.keys(a).sort(compareText);
+    const right = Object.keys(b).sort(compareText);
+    const end = Math.min(left.length, right.length);
+    for (let i = 0; i < end; i++) {
+      const order =
+        compareText(left[i], right[i]) || compare(a[left[i]], b[right[i]]);
+      if (order) return order;
+    }
+    return left.length - right.length;
+  }
+  throw new TypeError("Cannot order values of different types");
 }
 export interface SortOptions {
   desc?: boolean | readonly boolean[];

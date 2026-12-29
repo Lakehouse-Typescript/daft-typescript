@@ -95,6 +95,29 @@ node node_modules/daft-typescript/examples/partition-preview.mjs
 
 For a range source, `columnNames()` reads the first file’s header and footer. The default timestamp mode keeps the reader’s integer ticks. Use `timestamps: "date"` for top-level JavaScript dates. Each timestamp maps to the millisecond containing it, so one microsecond before the Unix epoch becomes `1969-12-31T23:59:59.999Z`.
 
+### Match events by timestamp
+
+Use `joinAsof` to attach the latest quote to each trade. With both Parquet
+timestamps in nanoseconds, `5_000n` includes quotes up to five microseconds
+old. The join compares the original integer ticks, including events a single
+nanosecond apart.
+
+```ts
+import { readParquet } from "daft-typescript";
+
+const priced = readParquet("trades.parquet").joinAsof(
+  readParquet("quotes.parquet"),
+  { on: "at", by: "symbol", strategy: "backward", tolerance: 5_000n },
+);
+console.log(await priced.limit(10).collect());
+```
+
+Use the same unit for both time columns and the inclusive tolerance. With
+`bigint` ticks, supply bigints or safe integer numbers. With JavaScript dates,
+use a numeric tolerance in milliseconds. Omit the tolerance for unlimited
+distance. Each trade keeps its place in the result. The first quote at a
+duplicate timestamp wins, and unmatched trades get null quote fields.
+
 ## Read SQL results
 
 Pass `await db.query(sql)` to `fromQueryResult` or `DataFrame.fromQueryResult`. DuckDB, Doris and Greptime supply named records. Iceberg SQL and Spark SQL supply positional rows. Both forms preserve the selected column order and the names of empty results.

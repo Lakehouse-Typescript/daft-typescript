@@ -1,4 +1,5 @@
 import {
+  compare,
   integer,
   key,
   listValue,
@@ -487,24 +488,59 @@ export interface AsOfOptions {
   leftBy?: string | readonly string[];
   rightBy?: string | readonly string[];
   strategy?: "backward" | "forward" | "nearest";
-  tolerance?: number;
+  /** Inclusive distance in the time column's units. Dates use milliseconds. */
+  tolerance?: number | bigint;
   prefix?: string;
   suffix?: string;
 }
-function timeValue(value: unknown) {
-  if (value == null) return null;
-  const n = value instanceof Date ? value.getTime() : value;
-  if (typeof n !== "number" || !Number.isFinite(n))
-    throw new TypeError("As-of keys must be finite numbers or dates");
-  return n;
+type Time = number | bigint;
+
+// Both sides of a streaming join share one clock. A later batch can introduce
+// bigint ticks, so remember whether earlier values would lose precision or units.
+function timeReader(tolerance: Time) {
+  let ticks = typeof tolerance === "bigint",
+    requiresNumber =
+      !ticks && tolerance !== Infinity && !Number.isSafeInteger(tolerance);
+  return (value: unknown): Time | null => {
+    if (value == null) return null;
+    const time = value instanceof Date ? value.getTime() : value;
+    if (typeof time === "bigint") ticks = true;
+    else if (typeof time !== "number" || !Number.isFinite(time))
+      throw new TypeError(
+        "As-of keys must be finite numbers, bigints or dates",
+      );
+    else if (value instanceof Date || !Number.isSafeInteger(time))
+      requiresNumber = true;
+    if (ticks && requiresNumber)
+      throw new TypeError(
+        "Use bigint or safe integer keys and tolerance in the same tick unit for bigint as-of joins",
+      );
+    return time;
+  };
 }
+
+function timeDistance(a: Time, b: Time) {
+  if (typeof a === "number" && typeof b === "number") {
+    const distance = Math.abs(a - b);
+    // Opposite safe integers can be more than MAX_SAFE_INTEGER ticks apart.
+    if (
+      distance <= Number.MAX_SAFE_INTEGER ||
+      !Number.isSafeInteger(a) ||
+      !Number.isSafeInteger(b)
+    )
+      return distance;
+  }
+  const difference = BigInt(a) - BigInt(b);
+  return difference < 0n ? -difference : difference;
+}
+
 interface TimedRow {
-  time: number;
+  time: Time;
   row: Row;
 }
 function lookup(
   rows: TimedRow[],
-  time: number,
+  time: Time,
   strategy: AsOfOptions["strategy"],
 ) {
   let lo = 0,
@@ -516,11 +552,12 @@ function lookup(
   }
   const next = rows[lo],
     prev = rows[lo - 1];
-  if (next?.time === time || strategy === "forward") return next;
+  if (strategy === "forward" || (next && compare(next.time, time) === 0))
+    return next;
   if (
     strategy === "nearest" &&
     next &&
-    (!prev || next.time - time <= time - prev.time)
+    (!prev || timeDistance(next.time, time) <= timeDistance(time, prev.time))
   )
     return next;
   return prev;
@@ -548,6 +585,7 @@ export function asOfPlan(left: Plan, right: Plan, options: AsOfOptions): Plan {
   if (!lx || !rx || lg.length !== rg.length)
     throw new Error("As-of joins need time keys and matching group keys");
   if (
+    (typeof tolerance !== "number" && typeof tolerance !== "bigint") ||
     !(tolerance >= 0) ||
     !["backward", "forward", "nearest"].includes(strategy)
   )
@@ -561,6 +599,7 @@ export function asOfPlan(left: Plan, right: Plan, options: AsOfOptions): Plan {
     parents: [left, right],
     async *run(ctx) {
       const input = { ...ctx, projection: undefined };
+      const timeValue = timeReader(tolerance);
       const index = new Map<string, TimedRow[]>();
       let rightNames: string[] = [];
       const shared = new Set(
@@ -578,10 +617,12 @@ export function asOfPlan(left: Plan, right: Plan, options: AsOfOptions): Plan {
         }
       }
       for (const [k, items] of index) {
-        items.sort((a, b) => a.time - b.time);
+        items.sort((a, b) => compare(a.time, b.time));
         index.set(
           k,
-          items.filter((r, i) => !i || items[i - 1].time !== r.time),
+          items.filter(
+            (r, i) => !i || compare(items[i - 1].time, r.time) !== 0,
+          ),
         );
       }
       for await (const b of left.run(input)) {
@@ -602,7 +643,10 @@ export function asOfPlan(left: Plan, right: Plan, options: AsOfOptions): Plan {
               ? undefined
               : lookup(index.get(k) ?? [], time, strategy);
           const match =
-            found && time != null && Math.abs(found.time - time) <= tolerance
+            found &&
+            time != null &&
+            (tolerance === Infinity ||
+              timeDistance(found.time, time) <= tolerance)
               ? found.row
               : undefined;
           return {

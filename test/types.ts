@@ -50,6 +50,10 @@ const parts: ParquetSourceFactory = async function* ({ signal }) {
   };
 };
 const partitions: DataFrame = readParquet(parts);
+void partitions.joinAsof(readParquet("quotes.parquet"), {
+  on: "timestamp",
+  tolerance: 5_000n,
+});
 // @ts-expect-error Listing factories yield file sources, not individual rows.
 readParquet(async function* () {
   yield { id: 1 };

@@ -273,23 +273,45 @@ function call(node: ExprCall, bindings?: Bindings): Expr {
       throw new Error(`Unsupported SQL function: ${name}`);
   }
 }
-function expression(node: SqlNode, bindings?: Bindings): Expr {
-  const compile = (child: SqlNode) => expression(child, bindings);
+function sqlLiteral(node: SqlNode) {
   switch (node.type) {
-    case "ref":
-      if (node.table) throw new Error("Use unqualified column names in SQL");
-      return bindings?.aliases?.get(node.name) ?? col(node.name);
     case "null":
-      return lit(null);
+      return null;
     case "integer":
-      if (Number.isSafeInteger(node.value)) return lit(node.value);
+      if (Number.isSafeInteger(node.value)) return node.value;
       if ("digits" in node && typeof node.digits === "string")
-        return lit(BigInt(node.digits));
+        return BigInt(node.digits);
       throw new RangeError("Expected the exact SQL integer token");
     case "numeric":
     case "string":
     case "boolean":
-      return lit(node.value);
+      return node.value;
+  }
+}
+
+function sqlIn(input: Expr, right: SqlNode, compile: (node: SqlNode) => Expr) {
+  // The parser unwraps a single candidate. Index literal lists once per
+  // plan and use SQL's three-valued OR for any row-dependent comparisons.
+  if (right.type !== "list") return input.zip(compile(right), sqlEqual);
+  const constants: unknown[] = [];
+  const tests: Expr[] = [];
+  for (const item of right.expressions) {
+    const value = sqlLiteral(item);
+    if (value === undefined) tests.push(input.zip(compile(item), sqlEqual));
+    else constants.push(sqlKey(value));
+  }
+  if (constants.length) tests.push(input.apply(sqlKey).isIn(constants));
+  return tests.reduce((a, b) => a.or(b));
+}
+
+function expression(node: SqlNode, bindings?: Bindings): Expr {
+  const compile = (child: SqlNode) => expression(child, bindings);
+  const literal = sqlLiteral(node);
+  if (literal !== undefined) return lit(literal);
+  switch (node.type) {
+    case "ref":
+      if (node.table) throw new Error("Use unqualified column names in SQL");
+      return bindings?.aliases?.get(node.name) ?? col(node.name);
     case "call":
       return call(node, bindings);
     case "unary": {
@@ -317,9 +339,13 @@ function expression(node: SqlNode, bindings?: Bindings): Expr {
       break;
     }
     case "binary": {
-      const x = compile(node.left),
-        y = compile(node.right);
+      const x = compile(node.left);
       const op = node.op;
+      if (op === "IN" || op === "NOT IN") {
+        const match = sqlIn(x, node.right, compile);
+        return op === "IN" ? match : match.not();
+      }
+      const y = compile(node.right);
       switch (op) {
         case "||":
           return x.zip(y, sqlConcat);
