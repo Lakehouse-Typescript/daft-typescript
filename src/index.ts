@@ -25,6 +25,7 @@ export {
   fromColumns as fromPyDict,
   fromColumns as from_pydict,
   fromArrow as from_arrow,
+  type ArrowBatchSource,
   type BatchMapper,
   type MapOptions,
 } from "./frame.js";

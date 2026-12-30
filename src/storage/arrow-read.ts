@@ -7,8 +7,7 @@ import {
   type IPCReadLimits,
   type IPCFileReadOptions,
 } from "arrow-typescript";
-import { unique, type Row, type Context } from "../core.js";
-import { Batch } from "../expr.js";
+import { arrowBatches } from "../frame/arrow.js";
 import { DataFrame } from "../frame.js";
 import { FileRef } from "../files.js";
 import { localFile, type RangeSource } from "./ranges.js";
@@ -106,38 +105,10 @@ async function* openSource(
   }
 }
 
-async function* readBatches(
-  file: RecordSource,
-  ctx: Context,
-  remaining: number,
-) {
-  const names = unique(file.schema.fields.map((f) => f.name));
-  if (ctx.schemaOnly) {
-    yield new Batch(names, [], ctx);
-    return;
-  }
-  let rows: Row[] = [];
-  let sent = false;
+async function* readRecords(file: RecordSource, signal?: AbortSignal) {
   for (let i = 0; i < file.numRecordBatches; i++) {
-    ctx.signal?.throwIfAborted();
-    const record = await file.readBatch(i);
-    ctx.signal?.throwIfAborted();
-    for (const row of record) {
-      rows.push(row);
-      remaining--;
-      if (rows.length === ctx.batchSize || !remaining) {
-        yield new Batch(names, rows, ctx);
-        if (!remaining) {
-          return;
-        }
-        ctx.signal?.throwIfAborted();
-        sent = true;
-        rows = [];
-      }
-    }
-  }
-  if (rows.length || !sent) {
-    yield new Batch(names, rows, ctx);
+    signal?.throwIfAborted();
+    yield await file.readBatch(i);
   }
 }
 
@@ -145,6 +116,7 @@ async function* readBatches(
 export function readArrow(source: ArrowSource, options: ReadArrowOptions = {}) {
   return new DataFrame({
     label: "Arrow IPC scan",
+    arrow: "view",
     parents: [],
     async *run(ctx, maxRows = Infinity) {
       const { signal: scanSignal, ...limits } = options;
@@ -155,7 +127,13 @@ export function readArrow(source: ArrowSource, options: ReadArrowOptions = {}) {
       const readOptions = { ...limits, columns: ctx.projection };
       try {
         for await (const file of openSource(source, readOptions, signal)) {
-          yield* readBatches(file, { ...ctx, signal }, maxRows);
+          // The IPC decoder has already applied the requested projection.
+          yield* arrowBatches(
+            readRecords(file, signal),
+            { ...ctx, projection: undefined, signal },
+            maxRows,
+            file.schema,
+          );
         }
       } finally {
         signal?.throwIfAborted();

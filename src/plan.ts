@@ -15,6 +15,8 @@ import { Batch, createAccumulator, type Expr, refs } from "./expr.js";
 export interface Plan {
   label: string;
   names?: string[];
+  /** Views share buffers, typed plans rebuild rows, partial plans infer computed fields. */
+  arrow?: "view" | "typed" | "partial";
   parents: Plan[];
   top?: (n: number) => Plan | undefined;
   // Only row-preserving operators may forward a requested prefix.
@@ -32,6 +34,7 @@ export async function* batches(
   ctx: Context,
   columns?: readonly string[],
   maxRows = Infinity,
+  fields?: Batch["arrowSchema"],
 ): AsyncGenerator<Batch> {
   let names = columns && unique(columns),
     buffer: Row[] = [],
@@ -56,13 +59,13 @@ export async function* batches(
       break;
     }
     if (buffer.length === ctx.batchSize) {
-      yield new Batch(names, buffer, ctx);
+      yield new Batch(names, buffer, ctx, fields);
       sent = true;
       buffer = [];
     }
   }
   if (!sent || buffer.length) {
-    yield new Batch(names ?? [], buffer, ctx);
+    yield new Batch(names ?? [], buffer, ctx, fields);
   }
 }
 export function scan(
@@ -83,7 +86,9 @@ export async function materialize(
 ): Promise<Batch> {
   const rows: Row[] = [];
   let names: string[] = plan.names ?? [];
+  let fields: Batch["arrowSchema"];
   for await (const batch of plan.run(ctx)) {
+    fields = batch.arrowSchema;
     ctx.signal?.throwIfAborted();
     names = batch.names;
     for (const row of batch.rows) {
@@ -91,7 +96,7 @@ export async function materialize(
     }
   }
   ctx.signal?.throwIfAborted();
-  return new Batch(names, rows, ctx);
+  return new Batch(names, rows, ctx, fields);
 }
 
 export async function materializeColumns(plan: Plan, ctx: Context) {
@@ -111,19 +116,25 @@ export async function materializeColumns(plan: Plan, ctx: Context) {
 }
 
 export async function schemaNames(plan: Plan, ctx: Context): Promise<string[]> {
-  if (plan.names) {
-    return plan.names;
+  return (
+    plan.names ??
+    (await emptyBatch(plan, { ...ctx, projection: undefined })).names
+  );
+}
+
+export async function emptyBatch(plan: Plan, ctx: Context): Promise<Batch> {
+  if (plan.arrow || !plan.names) {
+    const input = {
+      ...ctx,
+      projection: plan.arrow ? ctx.projection : undefined,
+      schemaOnly: true,
+      batchSize: 1,
+    };
+    for await (const batch of plan.run(input, 1)) {
+      return new Batch(batch.names, [], ctx, batch.arrowSchema);
+    }
   }
-  const input = {
-    ...ctx,
-    projection: undefined,
-    schemaOnly: true,
-    batchSize: 1,
-  };
-  for await (const batch of plan.run(input, 1)) {
-    return batch.names;
-  }
-  return [];
+  return new Batch(plan.names ?? [], [], ctx);
 }
 
 export function* split(b: Batch, ctx: Context) {
@@ -135,6 +146,10 @@ export function* split(b: Batch, ctx: Context) {
     yield b.slice(i, Math.min(ctx.batchSize, b.length - i), ctx);
   }
 }
+function materializedArrow(plan: Plan) {
+  return plan.arrow === "view" ? "typed" : plan.arrow;
+}
+
 export function transform(
   parent: Plan,
   label: string,
@@ -144,10 +159,11 @@ export function transform(
   return {
     label,
     names: options.preservesNames ? parent.names : undefined,
+    arrow: options.preservesNames ? materializedArrow(parent) : undefined,
     parents: [parent],
     async *run(ctx) {
       if (ctx.schemaOnly && options.preservesNames) {
-        yield new Batch(await schemaNames(parent, ctx), [], ctx);
+        yield await emptyBatch(parent, ctx);
         return;
       }
       const projection =
@@ -170,7 +186,11 @@ export function resolveColumns(
   parent: Plan,
   label: string,
   build: (input: Plan, names: string[]) => Plan,
-  options: { forwardLimit?: boolean; sharedLimit?: boolean } = {},
+  options: {
+    forwardLimit?: boolean;
+    sharedLimit?: boolean;
+    preservesArrow?: boolean;
+  } = {},
 ): Plan {
   if (parent.names) {
     return build(parent, parent.names);
@@ -178,6 +198,7 @@ export function resolveColumns(
   return {
     label,
     parents: [parent],
+    arrow: options.preservesArrow ? parent.arrow : undefined,
     async *run(ctx, maxRows) {
       // Discover the schema in the same pass even when the source is a one-shot stream.
       const prefix = options.forwardLimit ? maxRows : undefined;
@@ -200,6 +221,7 @@ export function resolveColumns(
         const replay: Plan = {
           label: "Input",
           names: batch.names,
+          arrow: parent.arrow,
           parents: [],
           async *run() {
             yield batch;
@@ -216,7 +238,7 @@ export function resolveColumns(
           },
         };
         const resolved = build(replay, batch.names);
-        if (ctx.schemaOnly && resolved.names) {
+        if (ctx.schemaOnly && resolved.names && !resolved.arrow) {
           yield new Batch(resolved.names, [], ctx);
           return;
         }
@@ -262,6 +284,11 @@ export function selectPlan(
     label,
     parents: [plan],
     names: known ?? (passthrough ? undefined : outputs),
+    arrow:
+      plan.arrow &&
+      expressions.some((e) => !wildcard(e) && e.sourceColumn === undefined)
+        ? "partial"
+        : plan.arrow,
     top:
       plan.top && rowOnly
         ? (n) => {
@@ -297,8 +324,12 @@ export function selectPlan(
         const all = resolve(b.names);
         const names = ctx.projection ?? all;
         requireColumns(all, names);
+        const arrow = b.arrowProjection(names, items);
         if (ctx.schemaOnly) {
-          return new Batch(names, [], ctx);
+          return new Batch(names, [], ctx, arrow?.schema);
+        }
+        if (arrow?.record) {
+          return new Batch(names, arrow.record, ctx);
         }
         const values = await Promise.all(
           items.map((e) => (scalar ? b.eval(e) : b.vector(e))),
@@ -311,6 +342,7 @@ export function selectPlan(
           names,
           { columns, start: 0, length: scalar ? 1 : b.length },
           ctx,
+          arrow?.schema,
         );
       };
       if (global && !ctx.schemaOnly) {
@@ -349,21 +381,24 @@ export function slicePlan(plan: Plan, offset: number, limit?: number): Plan {
           }
         : undefined,
     names: plan.names,
+    arrow: plan.arrow,
     async *run(ctx, maxRows) {
       if (limit === 0 || ctx.schemaOnly) {
-        yield new Batch(await schemaNames(plan, ctx), [], ctx);
+        yield await emptyBatch(plan, ctx);
         return;
       }
       let skip = offset,
         remaining = Math.min(limit ?? Infinity, maxRows ?? Infinity),
         sent = false,
-        names: string[] = [];
+        names: string[] = [],
+        fields: Batch["arrowSchema"];
       const input = {
         ...ctx,
         batchSize: Math.max(1, Math.min(ctx.batchSize, skip + remaining)),
       };
       for await (const b of plan.run(input, skip + remaining)) {
         names = b.names;
+        fields = b.arrowSchema;
         const start = Math.min(skip, b.length);
         skip -= start;
         const length = Math.min(b.length - start, remaining);
@@ -377,7 +412,7 @@ export function slicePlan(plan: Plan, offset: number, limit?: number): Plan {
         }
       }
       if (!sent) {
-        yield new Batch(names, [], ctx);
+        yield new Batch(names, [], ctx, fields);
       }
     },
   };
@@ -386,6 +421,7 @@ export function cachePlan(parent: Plan): Plan {
   let snapshot: Promise<Batch> | undefined;
   return {
     label: "Cache",
+    arrow: materializedArrow(parent),
     parents: [parent],
     names: parent.names,
     async *run(ctx) {
@@ -400,7 +436,7 @@ export function cachePlan(parent: Plan): Plan {
         },
       );
       const batch = await snapshot;
-      yield* batches(batch.rows, ctx, batch.names);
+      yield* batches(batch.rows, ctx, batch.names, Infinity, batch.arrowSchema);
     },
   };
 }

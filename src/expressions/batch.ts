@@ -5,6 +5,7 @@ import {
   type Context,
   type Row,
 } from "../core.js";
+import { RecordBatch, schema, type Schema } from "arrow-typescript";
 import type { Expr } from "../expr.js";
 
 interface ColumnBlock {
@@ -17,11 +18,19 @@ export class Batch {
   private readonly cache = new Map<Expr, Promise<unknown[]>>();
   constructor(
     readonly names: string[],
-    private data: Row[] | ColumnBlock,
+    private data: Row[] | ColumnBlock | RecordBatch,
     readonly ctx: Context,
-  ) {}
+    readonly arrowSchema?: Schema,
+  ) {
+    if ("numRows" in data) {
+      this.arrowSchema = data.schema;
+    }
+  }
+  get record() {
+    return "numRows" in this.data ? this.data : undefined;
+  }
   get length() {
-    return this.data.length;
+    return "numRows" in this.data ? this.data.numRows : this.data.length;
   }
   // A scan can borrow a slice of the input columns. Only row consumers need
   // objects, and mutations to those objects must stay local to this batch.
@@ -38,6 +47,9 @@ export class Batch {
   }
   rowReader() {
     const data = this.data;
+    if ("numRows" in data) {
+      return (i: number) => data.get(i)!;
+    }
     return Array.isArray(data)
       ? (i: number) => data[i]
       : columnReader(this.names, data.columns, data.start);
@@ -49,6 +61,13 @@ export class Batch {
       }
       return values;
     }
+    if ("numRows" in this.data) {
+      const vector = this.data.getChild(name)!;
+      for (let i = 0; i < vector.length; i++) {
+        values.push(vector.get(i));
+      }
+      return values;
+    }
     const { columns, start, length } = this.data;
     const input = columns[this.names.indexOf(name)];
     // Give expressions their own dense vector, including nulls for sparse cells.
@@ -56,6 +75,34 @@ export class Batch {
       values.push(input[start + i] ?? null);
     }
     return values;
+  }
+  // Direct references, including aliases, can reuse input vectors. Retain
+  // field hints on mixed projections too, never on a computed replacement.
+  arrowProjection(names: string[], items: Expr[]) {
+    if (!this.arrowSchema) {
+      return;
+    }
+    const fields = new Map(this.arrowSchema.fields.map((f) => [f.name, f]));
+    const projections = new Map(items.map((e) => [e.name, e.sourceColumn]));
+    const sources = names.map((name) =>
+      projections.has(name) ? projections.get(name) : name,
+    );
+    const kept = sources.flatMap((source, i) => {
+      const f = source && fields.get(source);
+      return f ? [{ ...f, name: names[i] }] : [];
+    });
+    const selected = schema(kept, this.arrowSchema.metadata);
+    const input = this.record;
+    const record =
+      input && kept.length === names.length
+        ? new RecordBatch(
+            selected,
+            sources.map((source) => input.getChild(source!)!),
+            input.numRows,
+            input.metadata,
+          )
+        : undefined;
+    return { schema: selected, record };
   }
   private cached(expr: Expr): Promise<unknown[]> | undefined {
     const own = this.cache.get(expr);
@@ -95,12 +142,20 @@ export class Batch {
   }
   slice(start: number, length: number, ctx: Context) {
     const data = this.data;
+    if ("numRows" in data) {
+      const record =
+        !start && length === data.numRows
+          ? data
+          : data.slice(start, start + length);
+      return new Batch(this.names, record, ctx);
+    }
     return new Batch(
       this.names,
       Array.isArray(data)
         ? data.slice(start, start + length)
         : { columns: data.columns, start: data.start + start, length },
       ctx,
+      this.arrowSchema,
     );
   }
   filter(keep: (i: number) => boolean, ctx: Context) {
@@ -109,6 +164,7 @@ export class Batch {
         this.names,
         this.data.filter((_, i) => keep(i)),
         ctx,
+        this.arrowSchema,
       );
     }
     const indices: number[] = [];
@@ -118,7 +174,7 @@ export class Batch {
       }
     }
     return indices.length === this.length
-      ? new Batch(this.names, this.data, ctx)
+      ? new Batch(this.names, this.data, ctx, this.arrowSchema)
       : this.subset(indices, ctx);
   }
   subset(indices: number[], ctx = this.ctx) {
@@ -128,15 +184,20 @@ export class Batch {
         this.names,
         indices.map((i) => data[i]),
         ctx,
+        this.arrowSchema,
       );
     }
-    const columns = data.columns.map((values) =>
-      indices.map((i) => values[data.start + i]),
-    );
+    const columns =
+      "numRows" in data
+        ? data.columns.map((v) => indices.map((i) => v.get(i)))
+        : data.columns.map((values) =>
+            indices.map((i) => values[data.start + i]),
+          );
     return new Batch(
       this.names,
       { columns, start: 0, length: indices.length },
       ctx,
+      this.arrowSchema,
     );
   }
 }

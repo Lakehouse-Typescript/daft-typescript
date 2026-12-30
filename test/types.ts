@@ -9,6 +9,8 @@ import {
   type ImageCodec,
   type DataFrame,
   type ArrowSource,
+  type ArrowBatchSource,
+  fromArrow,
   type ReadArrowOptions,
   type ArrowStreamOptions,
   col,
@@ -177,4 +179,13 @@ export function arrowRanges(bytes: Uint8Array, signal: AbortSignal) {
   // @ts-expect-error A range reader returns byte views.
   readArrow({ size: 8, readRange: () => 42 });
   return [frame, other];
+}
+
+export function scanArrowBatches(batch: RecordBatch) {
+  const records: ArrowBatchSource = (options) =>
+    fromArrow(batch).intoArrowBatches(options);
+  const query: DataFrame = fromArrow(records);
+  // @ts-expect-error Use a factory to give each action a fresh stream.
+  fromArrow(query.intoArrowBatches());
+  return query;
 }

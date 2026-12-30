@@ -10,7 +10,6 @@ import {
 import { Batch } from "../expr.js";
 import { DataFrame } from "../frame.js";
 import { scan, type Source } from "../plan.js";
-import type { Table, RecordBatch } from "arrow-typescript";
 
 export type Normalize<V> = undefined extends V
   ? Exclude<V, undefined> | null
@@ -96,12 +95,6 @@ function fromSnapshot<T extends Row>(
       }
     },
   });
-}
-export function fromArrow(table: Table | RecordBatch) {
-  return fromRows(
-    table.toArray(),
-    table.schema.fields.map((f) => f.name),
-  );
 }
 export function fromSource(
   source: Source,

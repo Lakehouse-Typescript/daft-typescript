@@ -39,7 +39,25 @@ export interface WriteArrowOptions extends ArrowStreamOptions, WriteOptions {
 }
 export async function toArrow(frame: DataFrame, options: ArrowOptions = {}) {
   checkArrowOptions(options);
-  return arrowBatch(await materialize(frame.plan, context(options)), options);
+  const ctx = context(options);
+  if (
+    frame.plan.arrow &&
+    frame.plan.arrow !== "partial" &&
+    !options.schema &&
+    !options.embeddings
+  ) {
+    // Keep record boundaries when the complete schema is known. Inferred
+    // frames still inspect all values before choosing the output types.
+    const records: RecordBatch[] = [];
+    for await (const record of arrowRecords(frame, options, {
+      ...ctx,
+      keepArrowBatches: frame.plan.arrow === "view",
+    })) {
+      records.push(record);
+    }
+    return new Table(records[0].schema, records);
+  }
+  return arrowBatch(await materialize(frame.plan, ctx), options);
 }
 
 export function checkArrowOptions(options: ArrowOptions) {
@@ -174,29 +192,50 @@ function arrowRecord(
   options: ArrowOptions,
   expected = options.schema,
 ) {
+  const hints =
+    !options.schema && !options.embeddings ? b.arrowSchema : undefined;
+  if (b.record && hints) {
+    return b.record;
+  }
+  if (!expected && hints && hints.fields.length === b.names.length) {
+    expected = hints;
+  }
   const names =
-    !b.rows.length && !b.names.length && expected
+    !b.length && !b.names.length && expected
       ? expected.fields.map((f) => f.name)
       : b.names;
   requireColumns(names, Object.keys(options.embeddings ?? {}));
   if (!names.length && !expected?.fields.length) {
-    return new RecordBatch(expected ?? arrowSchema([]), [], b.rows.length);
+    return new RecordBatch(expected ?? arrowSchema([]), [], b.length);
   }
-  const types = new Map(expected?.fields.map((f) => [f.name, f.type]));
-  return recordBatchFromArrays(
+  const types = new Map(
+    (expected ?? hints)?.fields.map((f) => [f.name, f.type]),
+  );
+  const record = recordBatchFromArrays(
     Object.fromEntries(
-      names.map((name) => [
-        name,
-        arrowColumn(
+      names.map((name) => {
+        const type = types.get(name);
+        const values = arrowColumn(name, b.column(name), options, type);
+        return [
           name,
-          b.rows.map((r) => r[name]),
-          options,
-          types.get(name),
-        ),
-      ]),
+          !expected && type && Array.isArray(values)
+            ? vectorFromArray(values, type)
+            : values,
+        ];
+      }),
     ),
     expected,
   );
+  if (!expected && hints?.fields.length) {
+    const original = new Map(hints.fields.map((f) => [f.name, f]));
+    const fields = record.schema.fields.map((f) => original.get(f.name) ?? f);
+    return new RecordBatch(
+      arrowSchema(fields, hints.metadata),
+      record.columns,
+      record.numRows,
+    );
+  }
+  return record;
 }
 
 export function arrowBatch(
@@ -215,13 +254,16 @@ async function* arrowRecords(
   ctx: Context,
 ) {
   let names = frame.plan.names ?? [];
+  let hints: Schema | undefined;
   let schema = options.schema;
   let sent = false;
   for await (const input of frame.plan.run(ctx)) {
     ctx.signal?.throwIfAborted();
     names = input.names;
-    for (const batch of split(input, ctx)) {
-      if (!batch.rows.length) {
+    hints = input.arrowSchema;
+    const batches = ctx.keepArrowBatches ? [input] : split(input, ctx);
+    for (const batch of batches) {
+      if (!batch.length) {
         continue;
       }
       const record = arrowRecord(batch, options, schema);
@@ -233,7 +275,7 @@ async function* arrowRecords(
   }
   ctx.signal?.throwIfAborted();
   if (!sent) {
-    yield arrowRecord(new Batch(names, [], ctx), options, schema);
+    yield arrowRecord(new Batch(names, [], ctx, hints), options, schema);
   }
 }
 

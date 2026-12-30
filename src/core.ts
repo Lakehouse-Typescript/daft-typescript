@@ -15,6 +15,8 @@ export interface Context {
   signal?: AbortSignal;
   projection?: string[];
   schemaOnly?: boolean;
+  /** Arrow tables can retain short records instead of copying into fixed-size pages. */
+  keepArrowBatches?: boolean;
 }
 export function integer(value: number, name: string, min = 0): number {
   if (!Number.isSafeInteger(value) || value < min) {

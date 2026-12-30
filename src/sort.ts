@@ -2,7 +2,7 @@ import { comparator, ordering, type Row, type SortOptions } from "./core.js";
 import { Batch, refs, type Expr } from "./expr.js";
 import {
   batches,
-  schemaNames,
+  emptyBatch,
   slicePlan,
   transform,
   type Plan,
@@ -104,6 +104,7 @@ export function sortPlan(
           .sort(cmp)
           .map((i) => b.rows[i]),
         ctx,
+        b.arrowSchema,
       );
     },
     { global: true, uses, preservesNames: true },
@@ -121,9 +122,10 @@ export function sortPlan(
       label: `Top ${n} [${columns}]`,
       parents: [parent],
       names: parent.names,
+      arrow: sorted.arrow,
       async *run(ctx, maxRows) {
         if (ctx.schemaOnly) {
-          yield new Batch(await schemaNames(parent, ctx), [], ctx);
+          yield await emptyBatch(parent, ctx);
           return;
         }
         if (ctx.projection?.length === 0) {
@@ -132,14 +134,16 @@ export function sortPlan(
         }
         const top = topRows(n, keys.length, options);
         let names: string[] = [];
+        let fields: Batch["arrowSchema"];
         const projection = ctx.projection
           ? [...new Set([...ctx.projection, ...uses])]
           : undefined;
         for await (const b of parent.run({ ...ctx, projection })) {
           names = b.names;
+          fields = b.arrowSchema;
           top.addBatch(b, await b.vectors(keys));
         }
-        yield* batches(top.rows(), ctx, names);
+        yield* batches(top.rows(), ctx, names, Infinity, fields);
       },
     });
   }

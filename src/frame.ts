@@ -85,13 +85,8 @@ import {
   type BatchMapper,
   type MapOptions,
 } from "./frame/operations.js";
-export {
-  fromRows,
-  fromColumns,
-  fromArrow,
-  range,
-  fromSource,
-} from "./frame/sources.js";
+export { fromRows, fromColumns, range, fromSource } from "./frame/sources.js";
+export { fromArrow, type ArrowBatchSource } from "./frame/arrow.js";
 export { GroupedDataFrame } from "./frame/groups.js";
 export type { BatchMapper, MapOptions } from "./frame/operations.js";
 
@@ -160,7 +155,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
           );
           return { ...selectPlan(input, fields, "columns"), label: "Rename" };
         },
-        { forwardLimit: true },
+        { forwardLimit: true, preservesArrow: true },
       ),
     );
   }
@@ -181,7 +176,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
             .map((n) => col(n));
           return { ...selectPlan(input, fields, "columns"), label };
         },
-        { forwardLimit: true },
+        { forwardLimit: true, preservesArrow: true },
       ),
     );
   }
@@ -227,6 +222,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
             b.names,
             b.rows.filter((row) => !columns.some((n) => test(row[n]))),
             ctx,
+            b.arrowSchema,
           );
         },
         { uses: names.length ? names : undefined, preservesNames: true },

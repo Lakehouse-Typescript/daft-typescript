@@ -72,6 +72,30 @@ console.log(await report.collect());
 
 The explicit selection gives the join both sets of column names. It reads the requested output fields and the join keys, leaving `note` in the source. Shared keys on full and right joins also carry the values from unmatched right rows.
 
+### Exchange batches with Polars
+
+`fromArrow` accepts an Arrow table, a record batch or a factory that returns a fresh sequence of record batches for each action. Direct selections, aliases and slices share the source buffers. Keep those buffers stable for the lifetime of the frame and its results.
+
+```ts
+import { DataFrame, scanArrow } from "polars-typescript";
+import { col, fromArrow } from "daft-typescript";
+
+const trips = new DataFrame(
+  { id: [null, 9007199254740993n], city: ["Lima", "Oslo"] },
+  { schema: { id: "Int64" } },
+);
+const routes = fromArrow((options) => trips.intoArrowBatches(options))
+  .select(col("id").alias("trip_id"), "city")
+  .limit(2);
+
+const result = await scanArrow((options) =>
+  routes.intoArrowBatches(options),
+).collect({ batchSize: 1 });
+console.log(result.toObject().trip_id); // [null, 9007199254740993n]
+```
+
+The factory receives `batchSize` and `signal`. Yield records with one consistent schema, including a zero-row record for an empty input. A preview can stop after a short record and closes the iterator as soon as it has enough rows.
+
 ### Preview an Arrow IPC file
 
 For local IPC files and positioned readers, `readArrow` opens the footer index and fetches selected columns from the record batches a preview needs. Paths and byte views also accept IPC streams, which the reader loads as a complete table.
@@ -138,7 +162,7 @@ Decimal inputs use unscaled bigints, so `-100n` at scale 4 represents `-0.0100`.
 
 For an empty result, `intoArrowBatches()` yields one zero-row batch so a writer can create the destination with the declared fields. `toArrowStream()` emits the schema and the end-of-stream marker.
 
-For inference, the first nonempty batch sets the fields. Supply a schema for columns that start with nulls or nested fields that appear later. Daft infers the width of `Float32Array` embeddings. Use `{ embeddings: { vec: 2 } }` with ordinary arrays as an alternative to a full schema.
+Arrow inputs carry their declared fields through direct projections, including empty results and columns that start with nulls. For inferred inputs, the first nonempty batch sets the fields. Supply a schema for columns that start with nulls or nested fields that appear later. Daft infers the width of `Float32Array` embeddings. Use `{ embeddings: { vec: 2 } }` with ordinary arrays as an alternative to a full schema.
 
 For a Lance storage adapter, `await createLanceDataset(storage, orders.intoArrowBatches(options))` writes the batches in one dataset version. For a matching table in `doris-typescript`, use `await db.streamLoad("orders", orders.toArrowStream(options), { format: "arrowstream" })`. The Doris HTTP endpoint accepts the same bytes with the `application/vnd.apache.arrow.stream` media type.
 

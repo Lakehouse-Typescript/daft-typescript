@@ -122,6 +122,8 @@ export class Expr<T = unknown> {
     readonly scope: Scope,
     readonly evaluate: Evaluator,
     readonly reducer?: Reducer,
+    // Only direct references and aliases retain the input Arrow field.
+    readonly sourceColumn?: string,
   ) {}
   alias(name: string): Expr<T> {
     return new Expr<T>(
@@ -130,6 +132,7 @@ export class Expr<T = unknown> {
       this.scope,
       (b) => b.eval(this),
       this.reducer,
+      this.sourceColumn,
     );
   }
   /** A synchronous, null-propagating scalar transformation. */
@@ -486,7 +489,14 @@ export function col<T = unknown>(name: string): Expr<T> {
   if (!name) {
     throw new Error("Expected a column name");
   }
-  return new Expr<T>(name, [name], "row", (b) => b.column(name));
+  return new Expr<T>(
+    name,
+    [name],
+    "row",
+    (b) => b.column(name),
+    undefined,
+    name,
+  );
 }
 export function lit<T>(value: T): Expr<T> {
   return new Expr<T>("literal", [], "literal", () => [value ?? null]);
