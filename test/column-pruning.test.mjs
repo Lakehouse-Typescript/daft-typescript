@@ -84,3 +84,103 @@ test("zero-column projections keep cardinality and literal star columns keep the
     { "*": 1, y: 2 },
   ]);
 });
+
+test("row-preserving unions prune both branches and align missing columns by name", async () => {
+  const bad = col("id").map(() => assert.fail("unused union field"));
+  const left = range(2).withColumn("bad", bad);
+  const right = range(2, 4).withColumn("bad", bad);
+  for (const union of ["concat", "unionAll", "unionAllByName"]) {
+    assert.deepEqual(await left[union](right).select("id").toColumns(), {
+      id: [0, 1, 2, 3],
+    });
+    assert.equal(await left[union](right).countRows(), 4);
+  }
+  const mixed = left.unionAllByName(right.withColumn("x", col("id").mul(2)));
+  assert.deepEqual(await mixed.select("x").toColumns(), {
+    x: [null, null, 4, 6],
+  });
+  await assert.rejects(
+    left.union(right).select("id").collect(),
+    /unused union field/,
+  );
+  await assert.rejects(mixed.select("wrong").collect(), /Unknown column/);
+});
+
+test("exploding and unpivoting retain the inputs that set row counts", async () => {
+  const input = fromColumns({
+    id: [1, 2, 3],
+    a: [[2, 4], [], null],
+    b: [[0, 1], null, []],
+  }).withColumn(
+    "bad",
+    col("id").map(() => assert.fail("unused reshape field")),
+  );
+  const flat = input.explode(["a", "b"], { indexColumn: "i" });
+  assert.deepEqual(await flat.columnNames(), ["id", "a", "b", "bad", "i"]);
+  assert.deepEqual(await flat.select("id", "i").toColumns({ batchSize: 1 }), {
+    id: [1, 1, 2, 3],
+    i: [0, 1, null, null],
+  });
+  assert.equal(await flat.countRows(), 4);
+  assert.equal(
+    await input.explode("a", { ignoreEmptyAndNull: true }).countRows(),
+    2,
+  );
+  const columns = input.unpivot("id", ["a", "b"]);
+  assert.deepEqual(await columns.columnNames(), ["id", "variable", "value"]);
+  assert.deepEqual(await columns.select("id", "value").toColumns(), {
+    id: [1, 1, 2, 2, 3, 3],
+    value: [[2, 4], [0, 1], [], null, null, []],
+  });
+  assert.deepEqual(await input.unpivot("id").select("variable").head(3), [
+    { variable: "a" },
+    { variable: "b" },
+    { variable: "bad" },
+  ]);
+  assert.equal(await input.unpivot("id").countRows(), 9);
+  await assert.rejects(
+    input.unpivot("id").select("value").collect(),
+    /unused reshape field/,
+  );
+  await assert.rejects(
+    fromColumns({ a: [[1, 2]], b: [[1]] })
+      .explode(["a", "b"])
+      .countRows(),
+    /matching lengths/,
+  );
+});
+
+test("as-of projection resolves collisions before pruning and keeps both sets of keys", async () => {
+  const fail = col("t").map(() => assert.fail("unused quote"));
+  const trades = fromColumns({
+    t: [2n, 1n, null],
+    ticker: ["A", "B", "A"],
+    price: [5, 6, 7],
+  }).withColumn("slow", fail);
+  const quotes = fromColumns({
+    t: [1n, 1n],
+    symbol: ["A", "B"],
+    price: [3, 4],
+  }).withColumn("slow", fail);
+  const joined = trades.joinAsof(quotes, {
+    on: "t",
+    leftBy: "ticker",
+    rightBy: "symbol",
+    suffix: "_q",
+  });
+  assert.deepEqual(await joined.columnNames(), [
+    "t",
+    "ticker",
+    "price",
+    "slow",
+    "symbol",
+    "price_q",
+    "slow_q",
+  ]);
+  assert.deepEqual(
+    await joined.select("price_q", "t").toColumns({ batchSize: 1 }),
+    { price_q: [3, 4, null], t: [2n, 1n, null] },
+  );
+  await assert.rejects(joined.select("missing").collect(), /Unknown column/);
+  await assert.rejects(joined.select("slow_q").collect(), /unused quote/);
+});

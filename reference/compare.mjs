@@ -129,15 +129,17 @@ function plans({ data, other }) {
     offset: d.offset(2).limit(3),
     unpivot: d.unpivot(["i"], ["x", "y"]),
   };
-  for (const how of ["inner", "left", "right", "outer", "semi", "anti"])
+  for (const how of ["inner", "left", "right", "outer", "semi", "anti"]) {
     out[how] = d.join(r, { on: "k", how });
-  for (const strategy of ["backward", "forward", "nearest"])
+  }
+  for (const strategy of ["backward", "forward", "nearest"]) {
     out["asof_" + strategy] = d.joinAsof(times, {
       leftOn: "i",
       rightOn: "t",
       by: "k",
       strategy,
     });
+  }
   return out;
 }
 function normalize(rows, ordered) {
@@ -195,8 +197,12 @@ try {
       env: { ...process.env, DAFT_ANALYTICS_ENABLED: "0" },
     },
   );
-  if (run.error) throw run.error;
-  if (run.status !== 0) throw new Error(run.stderr);
+  if (run.error) {
+    throw run.error;
+  }
+  if (run.status !== 0) {
+    throw new Error(run.stderr);
+  }
   const { daft, arrow, results, files, pixels, millis } = JSON.parse(
     run.stdout,
   );

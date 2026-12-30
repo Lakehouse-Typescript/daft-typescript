@@ -21,11 +21,23 @@ assert.equal(
 const stats = performance.now();
 const top = await range(n)
   .sort("id", true)
+  .select("id")
   .limit(10)
   .collect({ batchSize: 2048 });
 assert.deepEqual(
   top.map((row) => row.id),
   Array.from({ length: 10 }, (_, i) => n - 1 - i),
+);
+const sorted = performance.now();
+const matches = await range(100)
+  .join(range(n).select(col("id").mod(50).alias("id")), {
+    how: "semi",
+    on: "id",
+  })
+  .collect({ batchSize: 2048 });
+assert.deepEqual(
+  matches.map((r) => r.id),
+  Array.from({ length: 50 }, (_, i) => i),
 );
 const end = performance.now();
 console.log(
@@ -33,7 +45,8 @@ console.log(
     rows: n,
     groups: rows.length,
     aggregateMs: Math.round(stats - start),
-    topTenMs: Math.round(end - stats),
+    topTenMs: Math.round(sorted - stats),
+    semiJoinMs: Math.round(end - sorted),
     heapUsedMiB: Math.round(process.memoryUsage().heapUsed / 2 ** 20),
   }),
 );

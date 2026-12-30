@@ -43,12 +43,13 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
-    "test": "npm run build && npm run typecheck && node --test test/*.test.mjs",
+    "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.mjs\"",
     "test:parity": "npm run build && node reference/compare.mjs",
+    "test:plans": "npm run build && node reference/plans.mjs",
     "test:package": "node scripts/package.mjs",
     "test:local": "npm run build && node --test reference/media.mjs",
     "demo": "npm run build && node examples/search.mjs",
-    "format": "prettier --write src test scripts reference/*.mjs examples package.json tsconfig*.json README.md FEATURES.md",
+    "format": "prettier --write src test scripts reference/*.mjs examples package.json tsconfig*.json README.md FEATURES.md GUIDE.md",
     "prepack": "npm run build",
     "bench": "npm run build && node --max-old-space-size=96 scripts/bench.mjs",
     "lint": "node scripts/lint.mjs",
@@ -56,7 +57,7 @@
     "lint:code": "oxlint . --disable-nested-config --format unix"
   },
   "dependencies": {
-    "arrow-typescript": ">=0.1",
+    "arrow-typescript": ">=0.2",
     "csv-parse": ">=5",
     "csv-stringify": ">=6",
     "gifuct-js": ">=2",

@@ -22,12 +22,13 @@ test("SQL SUM ranks and filters adjacent wide totals exactly", async (t) => {
     const statement = db.prepare(text);
     statement.setReadBigInts(true);
     const expected = statement.all().map((row) => ({ ...row }));
-    for (const batchSize of [1, 2, 32])
+    for (const batchSize of [1, 2, 32]) {
       assert.deepEqual(
         await sql(text, { payments }).collect({ batchSize }),
         expected,
         text,
       );
+    }
   }
 });
 
@@ -132,10 +133,11 @@ test("SQL preserves adjacent identifiers through UNION, ordering and pagination"
     "(SELECT 9007199254740993 AS id UNION SELECT 9007199254740992 AS id " +
       "UNION SELECT 9007199254740991 AS id UNION SELECT 9007199254740993 AS id) ORDER BY 1 LIMIT 3",
   );
-  for (const batchSize of [1, 4])
+  for (const batchSize of [1, 4]) {
     assert.deepEqual(await report.toColumns({ batchSize }), {
       id: [Number.MAX_SAFE_INTEGER, a, b],
     });
+  }
   assert.throws(() => sql("SELECT 1 LIMIT 9007199254740993"), /limit/i);
   assert.throws(() => sql("SELECT 1 ORDER BY 9007199254740993"), /position/i);
 });

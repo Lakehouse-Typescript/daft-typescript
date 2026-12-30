@@ -123,3 +123,34 @@ test("a predicate and nested branches reuse the same evaluated values", async ()
   });
   assert.equal(calls, 4);
 });
+
+test("boolean expressions evaluate only undecided rows and preserve null truth tables", async () => {
+  const input = fromColumns({
+    flag: [true, false, null, null, true, false],
+    forAnd: ["true", "skip", "false", "true", null, "skip"],
+    forOr: ["skip", "false", "true", "false", "skip", null],
+  });
+  const yes = col("flag").and(col("forAnd").cast("boolean")).alias("a");
+  const no = col("flag").or(col("forOr").cast("boolean")).alias("b");
+  for (const batchSize of [1, 3, 10]) {
+    assert.deepEqual(await input.select(yes, no).toColumns({ batchSize }), {
+      a: [true, false, false, null, null, false],
+      b: [true, false, true, null, true, null],
+    });
+  }
+  const bad = lit("bad").cast("boolean");
+  assert.deepEqual(await input.select(lit(false).and(bad)).head(1), [
+    { literal: false },
+  ]);
+  assert.deepEqual(await input.select(lit(true).or(bad)).head(1), [
+    { literal: true },
+  ]);
+  await assert.rejects(
+    input.select(lit(null).and(bad)).collect(),
+    /Cannot cast/,
+  );
+  const first = rowNumber().over().eq(1);
+  assert.deepEqual(await input.select(col("flag").or(first)).toColumns(), {
+    flag: [true, false, null, null, true, false],
+  });
+});

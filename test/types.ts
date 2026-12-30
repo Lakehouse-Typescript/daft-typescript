@@ -4,9 +4,12 @@ import {
   type ImageValue,
   type MediaCodec,
   type ParquetSourceFactory,
+  type ParquetStreamOptions,
   type PivotLabel,
   type ImageCodec,
   type DataFrame,
+  type ArrowSource,
+  type ReadArrowOptions,
   type ArrowStreamOptions,
   col,
   fromColumns,
@@ -19,6 +22,7 @@ import {
   batchUdf,
   sql,
   readParquet,
+  toParquetStream,
   readArrow,
   rowNumber,
 } from "daft-typescript";
@@ -53,6 +57,23 @@ const parts: ParquetSourceFactory = async function* ({ signal }) {
   };
 };
 const partitions: DataFrame = readParquet(parts);
+const parquet: ParquetStreamOptions = {
+  schema: [
+    { name: "name", type: "string" },
+    { name: "count", type: "int" },
+  ],
+  batchRows: 512,
+  batchSize: 128,
+  compression: "snappy",
+};
+const stream: AsyncIterable<Uint8Array> = items.toParquetStream(parquet);
+const parquetChunks: AsyncGenerator<Uint8Array> = toParquetStream(
+  items,
+  parquet,
+);
+export { stream, parquetChunks };
+// @ts-expect-error Streaming requires known field types.
+items.toParquetStream({ batchRows: 512 });
 void partitions.joinAsof(readParquet("quotes.parquet"), {
   on: "timestamp",
   tolerance: 5_000n,
@@ -130,4 +151,30 @@ export function arrowLookups(
   stops: DataFrame,
 ) {
   return readArrow(bytes).select("trip", "station").join(stops, "station");
+}
+
+export function arrowRanges(bytes: Uint8Array, signal: AbortSignal) {
+  const options: ReadArrowOptions = {
+    maxConcurrentReads: 2,
+    signal,
+    maxDecodedBytes: 4_194_304,
+  };
+  const frame: DataFrame = readArrow(
+    {
+      size: bytes.length,
+      readRange(offset, length, request) {
+        request?.throwIfAborted();
+        return bytes.subarray(offset, offset + length);
+      },
+    },
+    options,
+  );
+  const positioned: ArrowSource = {
+    size: bytes.length,
+    readAt: async (start, length) => bytes.slice(start, start + length),
+  };
+  const other: DataFrame = readArrow(positioned);
+  // @ts-expect-error A range reader returns byte views.
+  readArrow({ size: 8, readRange: () => 42 });
+  return [frame, other];
 }

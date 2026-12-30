@@ -47,10 +47,11 @@ test("group ranking uses the same values for aggregate calls, aliases and positi
       { sales },
     );
     assert.match(report.explain(), /Top 1/);
-    for (const batchSize of [1, 3, 100])
+    for (const batchSize of [1, 3, 100]) {
       assert.deepEqual(await report.collect({ batchSize }), [
         { shop: "b", n: 2 },
       ]);
+    }
   }
   const report = sql(
     "SELECT shop, sum(amount) AS revenue FROM sales GROUP BY shop ORDER BY sum(amount) DESC NULLS LAST, shop LIMIT 2 OFFSET 1",
@@ -208,11 +209,12 @@ test("positions use the expanded select list and validate bounds", async () => {
     ).collect(),
     [{ label: "a", shop: "a", amount: 1, next: 2 }],
   );
-  for (const pos of ["-1", "0", "1.5", "3", "9007199254740992"])
+  for (const pos of ["-1", "0", "1.5", "3", "9007199254740992"]) {
     assert.throws(
       () => sql(`SELECT * FROM sales ORDER BY ${pos}`, { sales }),
       /ORDER BY position/,
     );
+  }
   assert.throws(
     () => sql("SELECT shop FROM sales ORDER BY 2", { sales }),
     /ORDER BY position/,

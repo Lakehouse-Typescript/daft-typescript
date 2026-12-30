@@ -47,12 +47,13 @@ test("JOIN USING matches numeric keys, preserves duplicate matches and keeps nul
       a,
       b,
     });
-    for (const batchSize of [1, 3, 64])
+    for (const batchSize of [1, 3, 64]) {
       assert.deepEqual(
         await report.collect({ batchSize }),
         [...matches, ...extra],
         kind,
       );
+    }
   }
 });
 
@@ -190,6 +191,7 @@ test("DataFrame operations keep typed keys even when SQL reads the same input", 
   assert.deepEqual(await a.agg(col("id").countDistinct()).collect(), [
     { id: 2 },
   ]);
-  for (const frame of [a.distinct(), a.union(b)])
+  for (const frame of [a.distinct(), a.union(b)]) {
     assert.deepEqual(await frame.toColumns(), { id: [1n, 1] });
+  }
 });

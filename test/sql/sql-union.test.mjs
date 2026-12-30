@@ -27,10 +27,12 @@ test("SQL unions agree with SQLite on positions, duplicates, ordering and pagina
       .all()
       .map((row) => ({ ...row }));
     const report = sql(text, { sales });
-    if (text.endsWith("LIMIT 5 OFFSET 1"))
+    if (text.endsWith("LIMIT 5 OFFSET 1")) {
       assert.match(report.explain(), /Top 6/);
-    for (const batchSize of [1, 3, 100])
+    }
+    for (const batchSize of [1, 3, 100]) {
       assert.deepEqual(await report.collect({ batchSize }), expected, text);
+    }
   }
 });
 
@@ -119,8 +121,9 @@ test("a preview can stop before the second branch opens", async () => {
 test("SQL checks branch widths and ordering while DataFrame unions retain their schema contract", async () => {
   const a = fromRows([{ x: 1 }]),
     b = fromRows([{ y: 2 }]);
-  for (const how of ["union", "unionAll"])
+  for (const how of ["union", "unionAll"]) {
     await assert.rejects(a[how](b).collect(), /identical column names/);
+  }
   assert.throws(
     () => sql("SELECT 1 AS x UNION SELECT 1 AS y, 2 AS z"),
     /same number/,
@@ -134,21 +137,23 @@ test("SQL checks branch widths and ordering while DataFrame unions retain their 
     () => sql("SELECT 1 AS x LIMIT 1 UNION SELECT 2 AS x"),
     /Parenthesize/,
   );
-  for (const by of ["0", "2", "missing", "sum(x)"])
+  for (const by of ["0", "2", "missing", "sum(x)"]) {
     assert.throws(
       () => sql(`SELECT 1 AS x UNION SELECT 2 AS y ORDER BY ${by}`),
       /ORDER BY/,
     );
+  }
   for (const text of [
     "(SELECT 1 AS x UNION SELECT 2 AS y ORDER BY 1) ORDER BY 1",
     "SELECT 1 AS x UNION SELECT 2 AS y LIMIT 1 LIMIT 2",
     "SELECT 1 AS x UNION (SELECT 2 AS y) OFFSET 1 OFFSET 2",
     "SELECT 1 AS x UNION (SELECT 2 AS y) LIMIT 1; SELECT 2",
     "SELECT 1 AS x UNION (SELECT 2 AS y) ORDER BY 1 FOR UPDATE",
-  ])
+  ]) {
     assert.throws(
       () => sql(text),
       /Syntax error|single LIMIT|single SELECT/,
       text,
     );
+  }
 });

@@ -17,8 +17,9 @@ export interface Context {
   schemaOnly?: boolean;
 }
 export function integer(value: number, name: string, min = 0): number {
-  if (!Number.isSafeInteger(value) || value < min)
+  if (!Number.isSafeInteger(value) || value < min) {
     throw new RangeError(`${name} must be an integer >= ${min}`);
+  }
   return value;
 }
 export function context(options: ExecutionOptions = {}): Context {
@@ -33,21 +34,26 @@ export function context(options: ExecutionOptions = {}): Context {
 export function namesOf(rows: readonly Row[]): string[] {
   const names = new Set<string>();
   for (const row of rows) {
-    if (!row || typeof row !== "object" || Array.isArray(row))
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
       throw new TypeError("Expected row objects");
-    for (const key of Object.keys(row)) names.add(key);
+    }
+    for (const key of Object.keys(row)) {
+      names.add(key);
+    }
   }
   return [...names];
 }
 export function unique(names: readonly string[]): string[] {
   const seen = new Set<string>();
   for (const name of names) {
-    if (typeof name !== "string" || !name)
+    if (typeof name !== "string" || !name) {
       throw new TypeError("Column names must be nonempty strings");
-    if (seen.has(name))
+    }
+    if (seen.has(name)) {
       throw new Error(
         `Duplicate column: ${name}. Use alias() to give outputs distinct names.`,
       );
+    }
     seen.add(name);
   }
   return [...seen];
@@ -56,12 +62,13 @@ export function requireColumns(
   names: readonly string[],
   requested: readonly string[],
 ) {
-  for (const name of requested)
+  for (const name of requested) {
     if (!names.includes(name)) {
       throw new Error(
         `Unknown column "${name}". Available columns: ${names.join(", ")}`,
       );
     }
+  }
 }
 export function valueAt(row: Row, name: string): unknown {
   return Object.hasOwn(row, name) ? (row[name] ?? null) : null;
@@ -100,23 +107,30 @@ export function asColumns(
   );
 }
 export function listValue(value: unknown): readonly unknown[] {
-  if (Array.isArray(value)) return value;
-  if (ArrayBuffer.isView(value) && !(value instanceof DataView))
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (ArrayBuffer.isView(value) && !(value instanceof DataView)) {
     return Array.from(value as unknown as ArrayLike<unknown>);
+  }
   throw new TypeError("Expected a list or typed array");
 }
 export function numberValue(value: unknown): number {
-  if (typeof value !== "number")
+  if (typeof value !== "number") {
     throw new TypeError(`Expected a number, got ${typeof value}`);
+  }
   return value;
 }
 export function stringValue(value: unknown): string {
-  if (typeof value !== "string")
+  if (typeof value !== "string") {
     throw new TypeError(`Expected a string, got ${typeof value}`);
+  }
   return value;
 }
 export function bool(value: unknown): boolean | null {
-  if (value == null || typeof value === "boolean") return value ?? null;
+  if (value == null || typeof value === "boolean") {
+    return value ?? null;
+  }
   throw new TypeError("Expected a boolean predicate");
 }
 
@@ -131,17 +145,30 @@ function isStruct(value: unknown): value is Row {
 
 // Type tags and length-delimited containers keep composite keys unambiguous.
 export function key(value: unknown): string {
-  if (value == null) return "null";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "bigint") return value + "n";
-  if (typeof value === "boolean" || typeof value === "number")
+  if (value == null) {
+    return "null";
+  }
+  if (typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "bigint") {
+    return value + "n";
+  }
+  if (typeof value === "boolean" || typeof value === "number") {
     return String(value);
-  if (value instanceof Date) return "D" + value.getTime();
-  if (value instanceof Uint8Array)
+  }
+  if (value instanceof Date) {
+    return "D" + value.getTime();
+  }
+  if (value instanceof Uint8Array) {
     return "B" + Buffer.from(value).toString("base64");
-  if (value instanceof Tensor) return "T" + key(value.toArray());
-  if (Array.isArray(value) || ArrayBuffer.isView(value))
+  }
+  if (value instanceof Tensor) {
+    return "T" + key(value.toArray());
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
     return "[" + Array.from(listValue(value), key).join(",") + "]";
+  }
   if (isStruct(value)) {
     return (
       "{" +
@@ -167,7 +194,9 @@ function compareText(a: string, b: string): number {
   for (let i = 0; i < end;) {
     const left = a.codePointAt(i)!;
     const right = b.codePointAt(i)!;
-    if (left !== right) return left < right ? -1 : 1;
+    if (left !== right) {
+      return left < right ? -1 : 1;
+    }
     i += left > 0xffff ? 2 : 1;
   }
   return a.length - b.length;
@@ -185,30 +214,50 @@ function isList(value: unknown): value is ArrayLike<unknown> {
 // Hash keys encode identity. Ordering compares the original values so that
 // numeric magnitude, binary prefixes and nested nulls survive each level.
 export function compare(a: unknown, b: unknown): number {
-  if (a === b) return 0;
-  if (a == null || b == null) return Number(a == null) - Number(b == null);
+  if (a === b) {
+    return 0;
+  }
+  if (a == null || b == null) {
+    return Number(a == null) - Number(b == null);
+  }
   if (
     (typeof a === "number" || typeof a === "bigint") &&
     (typeof b === "number" || typeof b === "bigint")
   ) {
     // Relational operators preserve bigint precision across the safe integer boundary.
-    if (a < b) return -1;
-    if (a > b) return 1;
+    if (a < b) {
+      return -1;
+    }
+    if (a > b) {
+      return 1;
+    }
     return Number(Number.isNaN(a)) - Number(Number.isNaN(b));
   }
-  if (typeof a === "boolean" && typeof b === "boolean") return a ? 1 : -1;
-  if (typeof a === "string" && typeof b === "string") return compareText(a, b);
-  if (a instanceof Date && b instanceof Date)
+  if (typeof a === "boolean" && typeof b === "boolean") {
+    return a ? 1 : -1;
+  }
+  if (typeof a === "string" && typeof b === "string") {
+    return compareText(a, b);
+  }
+  if (a instanceof Date && b instanceof Date) {
     return compare(a.getTime(), b.getTime());
-  if (a instanceof Uint8Array && b instanceof Uint8Array)
+  }
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
     return Buffer.compare(a, b);
-  if (a instanceof Tensor && b instanceof Tensor)
+  }
+  if (a instanceof Tensor && b instanceof Tensor) {
     return a.ndim - b.ndim || compare(a.toArray(), b.toArray());
+  }
+  return compareNested(a, b);
+}
+function compareNested(a: unknown, b: unknown): number {
   if (isList(a) && isList(b)) {
     const end = Math.min(a.length, b.length);
     for (let i = 0; i < end; i++) {
       const order = compare(a[i], b[i]);
-      if (order) return order;
+      if (order) {
+        return order;
+      }
     }
     return a.length - b.length;
   }
@@ -219,7 +268,9 @@ export function compare(a: unknown, b: unknown): number {
     for (let i = 0; i < end; i++) {
       const order =
         compareText(left[i], right[i]) || compare(a[left[i]], b[right[i]]);
-      if (order) return order;
+      if (order) {
+        return order;
+      }
     }
     return left.length - right.length;
   }
@@ -231,8 +282,9 @@ export interface SortOptions {
 }
 export function comparator(count: number, options: SortOptions) {
   const unpack = (value: boolean | readonly boolean[] | undefined) => {
-    if (Array.isArray(value) && value.length !== count)
+    if (Array.isArray(value) && value.length !== count) {
       throw new Error("Expected one sort option per sort key");
+    }
     return Array.from({ length: count }, (_, i) =>
       typeof value === "boolean" ? value : value?.[i],
     );
@@ -243,11 +295,16 @@ export function comparator(count: number, options: SortOptions) {
     for (let k = 0; k < count; k++) {
       const a = left[k],
         b = right[k];
-      if (a == null && b == null) continue;
-      if (a == null || b == null)
+      if (a == null && b == null) {
+        continue;
+      }
+      if (a == null || b == null) {
         return (a == null ? -1 : 1) * ((first[k] ?? desc[k]) ? 1 : -1);
+      }
       const c = compare(a, b);
-      if (c) return desc[k] ? -c : c;
+      if (c) {
+        return desc[k] ? -c : c;
+      }
     }
     return 0;
   };
@@ -319,18 +376,36 @@ export interface Field {
   shape?: number[];
 }
 export function inferType(value: unknown): DType {
-  if (value == null) return "null";
-  if (value instanceof Date) return "timestamp";
-  if (value instanceof Tensor) return "tensor";
-  if (value instanceof Uint8Array) return "binary";
-  if (value instanceof Float32Array || value instanceof Float64Array)
+  if (value == null) {
+    return "null";
+  }
+  if (value instanceof Date) {
+    return "timestamp";
+  }
+  if (value instanceof Tensor) {
+    return "tensor";
+  }
+  if (value instanceof Uint8Array) {
+    return "binary";
+  }
+  if (value instanceof Float32Array || value instanceof Float64Array) {
     return "embedding";
-  if (Array.isArray(value) || ArrayBuffer.isView(value)) return "list";
-  if (typeof value === "number")
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    return "list";
+  }
+  if (typeof value === "number") {
     return Number.isSafeInteger(value) ? "int" : "float";
-  if (typeof value === "string") return "string";
-  if (typeof value === "bigint") return "bigint";
-  if (typeof value === "boolean") return "bool";
+  }
+  if (typeof value === "string") {
+    return "string";
+  }
+  if (typeof value === "bigint") {
+    return "bigint";
+  }
+  if (typeof value === "boolean") {
+    return "bool";
+  }
   const kind = (value as Row).kind;
   if (
     kind === "image" ||
@@ -338,8 +413,9 @@ export function inferType(value: unknown): DType {
     kind === "video" ||
     kind === "file" ||
     kind === "document"
-  )
+  ) {
     return kind;
+  }
   return "struct";
 }
 export class FieldInference {
@@ -354,10 +430,13 @@ export class FieldInference {
       this.nullable = true;
       return;
     }
-    if (this.type === "mixed") return;
+    if (this.type === "mixed") {
+      return;
+    }
     const type = inferType(value);
-    if (this.type === "null") this.type = type;
-    else if (this.type !== type) {
+    if (this.type === "null") {
+      this.type = type;
+    } else if (this.type !== type) {
       this.type =
         (this.type === "int" && type === "float") ||
         (this.type === "float" && type === "int")
@@ -365,20 +444,28 @@ export class FieldInference {
           : "mixed";
       this.shape = null;
     }
-    if (this.shape === null) return;
+    if (this.shape === null) {
+      return;
+    }
     let shape: readonly number[];
-    if (value instanceof Tensor) shape = value.shape;
-    else if (type === "image") {
+    if (value instanceof Tensor) {
+      shape = value.shape;
+    } else if (type === "image") {
       const { height, width } = value as { height: number; width: number };
       shape = [height, width, 4];
-    } else if (type === "embedding") shape = [(value as Float32Array).length];
-    else return;
-    if (!this.shape) this.shape = [...shape];
-    else if (
+    } else if (type === "embedding") {
+      shape = [(value as Float32Array).length];
+    } else {
+      return;
+    }
+    if (!this.shape) {
+      this.shape = [...shape];
+    } else if (
       this.shape.length !== shape.length ||
       shape.some((n, i) => n !== this.shape![i])
-    )
+    ) {
       this.shape = null;
+    }
   }
 
   finish(): Field {
@@ -393,6 +480,8 @@ export class FieldInference {
 
 export function field(name: string, values: unknown[]): Field {
   const state = new FieldInference(name);
-  for (const value of values) state.add(value);
+  for (const value of values) {
+    state.add(value);
+  }
   return state.finish();
 }

@@ -32,8 +32,9 @@ test("query results snapshot ordered columns and values", async () => {
 });
 
 test("query inputs require unambiguous aliases and a value for each column", () => {
-  for (const columns of [["a", { name: "a" }], [""], [{}], [null], null])
+  for (const columns of [["a", { name: "a" }], [""], [{}], [null], null]) {
     assert.throws(() => fromQueryResult({ columns, rows: [] }), /column/i);
+  }
   for (const rows of [
     null,
     [null],
@@ -46,8 +47,9 @@ test("query inputs require unambiguous aliases and a value for each column", () 
     [{ a: 1, b: 2 }],
     [{ a: undefined }],
     [Object.create({ a: 1 })],
-  ])
+  ]) {
     assert.throws(() => fromQueryResult({ columns: ["a"], rows }), /query/i);
+  }
 });
 
 test("stream actions open fresh cursors and release them after previews and failures", async () => {
@@ -147,7 +149,9 @@ test("cancelled query streams preserve the reason across open, read and cleanup 
           },
           async return() {
             closed++;
-            if (phase === "close") controller.abort(reason);
+            if (phase === "close") {
+              controller.abort(reason);
+            }
             throw new Error("cursor closed");
           },
         },

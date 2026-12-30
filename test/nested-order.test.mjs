@@ -149,10 +149,11 @@ test("incompatible nested values follow the scalar comparison contract", async (
     [[1], { n: 1 }],
     [new Date(1), [1]],
   ]) {
-    for (const values of [x, x.toReversed()])
+    for (const values of [x, x.toReversed()]) {
       await assert.rejects(
         indexed(values).sort("x").collect(),
         /different types/,
       );
+    }
   }
 });

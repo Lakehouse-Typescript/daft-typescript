@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { writeParquet } from "parquet-typescript";
-import { readParquet } from "daft-typescript";
+import { fromRows, lit, readParquet } from "daft-typescript";
 
 const rows = [
   { id: 9007199254740993n, note: null },
@@ -55,12 +55,29 @@ test("Parquet scans accept byte views, buffers and reusable positioned readers",
   ]);
 });
 
+test("Parquet counts and literal projections keep filters and multi-file limits", async () => {
+  const frame = readParquet([bytes, buffer, bytes], {
+    filter: { column: "id", op: "gt", value: rows[0].id },
+    limit: 2n,
+  });
+  assert.equal(await frame.countRows({ batchSize: 1 }), 2);
+  assert.deepEqual(await frame.select(lit("ok").alias("v")).toColumns(), {
+    v: ["ok", "ok"],
+  });
+  assert.equal(await frame.offset(1).limit(5).countRows(), 1);
+  assert.deepEqual(await readParquet([bytes, bytes]).offset(1).head(2), [
+    rows[1],
+    rows[0],
+  ]);
+});
+
 test("range scans check file sizes, response lengths and cancellation", async () => {
-  for (const size of [-1, 2 ** 53, NaN])
+  for (const size of [-1, 2 ** 53, NaN]) {
     await assert.rejects(
       readParquet({ size, readRange: assert.fail }).collect(),
       /Parquet source size/,
     );
+  }
   await assert.rejects(
     readParquet({
       size: bytes.length,
@@ -112,7 +129,9 @@ test("column discovery reads the Parquet footer and leaves data pages for collec
   const source = {
     size: file.length,
     readRange(start, length) {
-      if (start < footer && start + length > 4) dataReads++;
+      if (start < footer && start + length > 4) {
+        dataReads++;
+      }
       return file.subarray(start, start + length);
     },
   };
@@ -238,7 +257,9 @@ test("a listing cancelled between files rejects partial results with the caller'
           await Promise.resolve();
           controller.abort(reason);
           assert.equal(signal.reason, reason);
-          if (fail) throw new Error("listing closed");
+          if (fail) {
+            throw new Error("listing closed");
+          }
         },
         action ? {} : options,
       );
@@ -258,7 +279,9 @@ test("a failed next() closes the partition cursor exactly once", async () => {
     [Symbol.asyncIterator]() {
       return {
         async next() {
-          if (pulls++ === 0) return { done: false, value: bytes };
+          if (pulls++ === 0) {
+            return { done: false, value: bytes };
+          }
           throw failure;
         },
         async return() {
@@ -276,6 +299,7 @@ test("empty listings preserve declared columns and validate limits before openin
   let opened = 0;
   const empty = async function* () {
     opened++;
+    yield* [];
   };
   const frame = readParquet(empty, { columns: ["id", "note"] });
   assert.deepEqual(await frame.columnNames(), ["id", "note"]);
@@ -294,4 +318,118 @@ test("empty listings preserve declared columns and validate limits before openin
     await readParquet(bytes, { limit: 2n ** 63n - 1n }).collect(),
     rows,
   );
+});
+
+function trackedFile(data) {
+  const reads = [];
+  const file = {
+    size: data.length,
+    readRange(start, length) {
+      reads.push([start, start + length]);
+      return data.subarray(start, start + length);
+    },
+  };
+  return { file, reads };
+}
+
+test("a filtered preview reuses the header, trailer and footer inside one scan", async () => {
+  const { file, reads } = trackedFile(bytes);
+  const frame = readParquet(file, {
+    filter: { column: "id", op: "eq", value: rows[1].id },
+  });
+  assert.deepEqual(await frame.limit(1).collect(), [rows[1]]);
+  assert.equal(reads.length, 4);
+  assert.equal(
+    new Set(reads.map(([start, end]) => start + "-" + end)).size,
+    reads.length,
+  );
+  const first = reads.splice(0);
+  assert.deepEqual(await frame.limit(1).collect(), [rows[1]]);
+  assert.deepEqual(reads, first);
+});
+
+test("the decoder fetches only missing bytes when its window overlaps metadata", async () => {
+  const { file, reads } = trackedFile(bytes);
+  assert.deepEqual(await readParquet(file).collect(), rows);
+  let next = 0;
+  for (const [start, end] of reads.sort(([a], [b]) => a - b)) {
+    assert.equal(start, next);
+    next = end;
+  }
+  assert.equal(next, bytes.length);
+  // Tight retention budgets also work when only the header fits.
+  for (const readAheadBufferBytes of [1, 4, 12]) {
+    assert.deepEqual(
+      await readParquet(file, {
+        readLimits: { readAheadBufferBytes },
+      }).collect(),
+      rows,
+    );
+  }
+});
+
+test("a decoder window fully covered by a large footer uses no new metadata reads", async () => {
+  const schema = [
+    { name: "id", type: "long" },
+    { name: "note", type: "string" },
+  ];
+  const data = Array.from({ length: 140 }, (_, i) => ({
+    id: BigInt(i),
+    note: "row " + i,
+  }));
+  const encoded = Buffer.concat(
+    await Array.fromAsync(
+      fromRows(data).toParquetStream({ schema, batchRows: 1 }),
+    ),
+  );
+  const footer = encoded.length - 8 - encoded.readUInt32LE(encoded.length - 8);
+  assert.ok(encoded.length - footer > 16384);
+  const { file, reads } = trackedFile(encoded);
+  assert.deepEqual(await readParquet(file).limit(1).collect(), [data[0]]);
+  assert.equal(
+    reads.filter(([start, end]) => start === 0 || end > footer).length,
+    3,
+  );
+});
+
+test("the next action sees a new schema at the same size and offsets", async () => {
+  const encode = (name, id) =>
+    writeParquet([{ name, type: "long" }], [{ [name]: id }]);
+  let current = encode("id", 1n);
+  const file = {
+    size: current.length,
+    readRange(start, n) {
+      return current.subarray(start, start + n);
+    },
+  };
+  const frame = readParquet(file);
+  assert.deepEqual(await frame.collect(), [{ id: 1n }]);
+  current = encode("ix", 2n);
+  assert.equal(current.length, file.size);
+  assert.deepEqual(await frame.collect(), [{ ix: 2n }]);
+});
+
+test("a partial window still propagates source errors and cancellation", async () => {
+  for (const abort of [false, true]) {
+    const ctl = new AbortController();
+    const reason = new Error("changed during decode");
+    const file = {
+      size: bytes.length,
+      readRange(start, n, signal) {
+        if (start === 4) {
+          if (abort) {
+            ctl.abort(reason);
+            assert.equal(signal.reason, reason);
+          } else {
+            throw reason;
+          }
+        }
+        return bytes.subarray(start, start + n);
+      },
+    };
+    await assert.rejects(
+      readParquet(file).collect({ signal: ctl.signal }),
+      (error) => error === reason,
+    );
+  }
 });

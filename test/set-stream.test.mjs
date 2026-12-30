@@ -54,8 +54,11 @@ test("inferred schemas use each source once and close both on preview or error",
     const left = tracked(events, "l", [{ id: 1 }, { id: 2 }]);
     const right = tracked(events, "r", [{ b: "x" }, { b: "y" }]);
     const page = left[op](right).head(1);
-    if (op === "concat") await assert.rejects(page, /identical column/);
-    else assert.deepEqual(await page, [{ id: 1, b: null }]);
+    if (op === "concat") {
+      await assert.rejects(page, /identical column/);
+    } else {
+      assert.deepEqual(await page, [{ id: 1, b: null }]);
+    }
     assert.deepEqual(events.sort(), ["close l", "close r", "l0", "r0"]);
   }
 });
@@ -107,12 +110,13 @@ test("set operations use complete rows before projection, preserving multiplicit
     union: [1, 1, 1n, null, NaN, 1n, 2],
   };
   for (const [op, k] of Object.entries(expected)) {
-    for (const batchSize of [1, 3, 64])
+    for (const batchSize of [1, 3, 64]) {
       assert.deepEqual(
         await a[op](b).select("k").toColumns({ batchSize }),
         { k },
         op,
       );
+    }
     assert.deepEqual(await a.limit(0)[op](b.limit(0)).toColumns(), {
       k: [],
       v: [],

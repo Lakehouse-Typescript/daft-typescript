@@ -76,7 +76,9 @@ test("Euclidean distances keep finite differences and dot products retain small 
 test("normalization scales before conversion to Float32, including in embedding batches", async () => {
   const expected = Float32Array.of(0.6, -0.8);
   const values = [new Float64Array([3e290, -4e290]), [3e-290, -4e-290]];
-  for (const v of values) assert.deepEqual(normalize(v), expected);
+  for (const v of values) {
+    assert.deepEqual(normalize(v), expected);
+  }
   assert.deepEqual(normalize([0, 0]), new Float32Array(2));
   assert.throws(() => normalize([Infinity]), /finite/);
   assert.throws(() => normalize([]), /dimensions/);

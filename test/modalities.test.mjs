@@ -51,9 +51,9 @@ test("PNG decode, crop, grayscale, resize, hash and tensor layout", async () => 
     .collect();
   assert.deepEqual([r.w, r.h], [2, 2]);
   assert.deepEqual([...r.crop.data], [0, 255, 0, 255, 0, 255, 0, 255]);
-  assert.deepEqual([...r.gray.data.slice(0, 4)], [76, 76, 76, 255]);
+  assert.deepEqual(Array.from(r.gray.data.subarray(0, 4)), [76, 76, 76, 255]);
   assert.deepEqual(r.chw.shape, [3, 2, 2]);
-  assert.deepEqual([...r.chw.data.slice(0, 3)], [1, 0, 0]);
+  assert.deepEqual(Array.from(r.chw.data.slice(0, 3)), [1, 0, 0]);
   assert.match(r.hash, /^[0-9a-f]{16}$/);
   assert.ok(Object.values(n).every((v) => v === null));
   assert.deepEqual((await decodeImageValue(data)).data, pixels);
@@ -174,9 +174,12 @@ test("batch embeddings skip nulls and feed similarity and vector search", async 
       "text",
       async (batch) => {
         calls.push(batch);
-        return batch.map((t) =>
-          t === "red" ? [2, 0] : t === "rose" ? [1, 1] : [0, 2],
-        );
+        return batch.map((t) => {
+          if (t === "red") {
+            return [2, 0];
+          }
+          return t === "rose" ? [1, 1] : [0, 2];
+        });
       },
       { dimensions: 2, batchSize: 2, normalize: true },
     ),

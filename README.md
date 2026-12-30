@@ -33,7 +33,7 @@ page extraction, run `npm install unpdf` alongside `daft-typescript`.
 
 - [Group and filter sales](GUIDE.md#query-a-table) with typed expressions.
 - [Preview a Parquet dataset](GUIDE.md#preview-a-partitioned-dataset) from object storage.
-- [Stream Arrow batches](GUIDE.md#stream-arrow-batches) to storage or a query engine.
+- [Preview an Arrow IPC file](GUIDE.md#preview-an-arrow-ipc-file) with range reads or [stream batches](GUIDE.md#write-a-stream) to storage or a query engine.
 - [Prepare image batches](GUIDE.md#prepare-image-batches) for a model.
 
 [DataFrame guide](GUIDE.md) · [Examples](examples) · [Development](GUIDE.md#development)

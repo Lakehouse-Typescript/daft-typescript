@@ -94,19 +94,22 @@ test("bigint joins check both time columns and the tolerance across batches", as
       );
     }
   }
-  for (const tolerance of [1.5, 2 ** 53])
+  for (const tolerance of [1.5, 2 ** 53]) {
     await assert.rejects(
       ticks.joinAsof(ticks, { on: "t", tolerance }).collect(),
       /safe integer keys and tolerance/,
     );
-  for (const tolerance of [-1n, -1, NaN, "1", null])
+  }
+  for (const tolerance of [-1n, -1, NaN, "1", null]) {
     assert.throws(
       () => ticks.joinAsof(ticks, { on: "t", tolerance }),
       /Invalid as-of/,
     );
-  for (const t of [NaN, Infinity, new Date(NaN), "1"])
+  }
+  for (const t of [NaN, Infinity, new Date(NaN), "1"]) {
     await assert.rejects(
       ticks.joinAsof(fromRows([{ t }]), { on: "t" }).collect(),
       /As-of keys/,
     );
+  }
 });

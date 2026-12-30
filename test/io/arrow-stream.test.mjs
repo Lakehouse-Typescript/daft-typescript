@@ -79,7 +79,9 @@ test("one IPC stream preserves an explicit schema and dictionaries across batche
       batches.flatMap((b) => b.toArray()),
       orders,
     );
-    for (const batch of batches) assert.deepEqual(batch.schema, fields);
+    for (const batch of batches) {
+      assert.deepEqual(batch.schema, fields);
+    }
   }
   const batches = await Array.fromAsync(
     intoArrowBatches(source, { schema: fields, batchSize: 2 }),

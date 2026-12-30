@@ -57,6 +57,36 @@ test("empty CSV shards keep the schema of later files", async (t) => {
   );
 });
 
+test("text previews stop at the requested row across shards and partial batches", async (t) => {
+  const p = await folder(t);
+  await writeFile(p("first"), "id,tag\n1,a\n2,b\n");
+  await writeFile(p("second"), "id,tag\n3,c\n4,d\n5,e\n");
+  await writeFile(p("header"), "id,tag\n");
+  const missing = p("missing");
+  assert.deepEqual(await readCsv([p("header"), missing]).columnNames(), [
+    "id",
+    "tag",
+  ]);
+  await writeFile(
+    p("lines"),
+    [1, 2, 3, 4, 5].map((id) => JSON.stringify({ id })).join("\n") +
+      "\ninvalid\n",
+  );
+  for (const frame of [
+    readCsv([p("first"), p("second"), missing]),
+    readJson(p("lines"), { columns: ["id"] }),
+    readJson(p("lines"), { inferRows: 2 }),
+  ]) {
+    assert.deepEqual(
+      await frame.select("id").limit(5).toColumns({ batchSize: 3 }),
+      {
+        id: [1, 2, 3, 4, 5],
+      },
+    );
+    await assert.rejects(frame.collect(), /ENOENT|Invalid JSON/);
+  }
+});
+
 test("invalid CSV bytes cannot merge keys or replace a complete output", async (t) => {
   const p = await folder(t);
   await writeFile(p("out"), "complete");
@@ -120,8 +150,9 @@ test("binary casts retain leading U+FEFF in a text field", async () => {
   const text = ["\ufeffA", "A", "\ufeff", "", null];
   const frame = fromRows(text.map((id) => ({ id })));
   const encoded = col("id").cast("binary");
-  for (const type of ["utf8", "string"])
+  for (const type of ["utf8", "string"]) {
     assert.deepEqual(await frame.select(encoded.cast(type)).toColumns(), {
       id: text,
     });
+  }
 });

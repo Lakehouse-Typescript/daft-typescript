@@ -26,12 +26,13 @@ test("SQL || keeps account labels distinct in groups, rankings and unions", asyn
       .prepare(query)
       .all()
       .map((r) => ({ ...r }));
-    for (const batchSize of [1, 3, 64])
+    for (const batchSize of [1, 3, 64]) {
       assert.deepEqual(
         await sql(query, { orders }).collect({ batchSize }),
         expected,
         query,
       );
+    }
   }
 });
 
@@ -137,4 +138,23 @@ test("SQL CASE and COALESCE skip unused scalar and row branches", async () => {
     sql("SELECT COALESCE(NULL, 9007199254740993 / 0) AS v").collect(),
     /Division by zero/,
   );
+});
+
+test("SQL boolean shortcuts protect fallible expressions and retain unknown results", async () => {
+  const data = fromRows([
+    { ok: true, n: 0n },
+    { ok: false, n: 2n },
+    { ok: null, n: 2n },
+  ]);
+  const query = sql(
+    "SELECT ok OR 8 / n > 5 AS a, NOT ok AND 8 / n > 2 AS b FROM data",
+    { data },
+  );
+  for (const batchSize of [1, 2, 10]) {
+    assert.deepEqual(await query.collect({ batchSize }), [
+      { a: true, b: false },
+      { a: false, b: true },
+      { a: null, b: null },
+    ]);
+  }
 });

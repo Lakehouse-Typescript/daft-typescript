@@ -36,15 +36,25 @@ function htmlText(source: string) {
   ]);
   const parser = new Parser({
     onopentag(name) {
-      if (hidden.has(name)) skip++;
-      if (!skip && blocks.has(name)) text += "\n";
+      if (hidden.has(name)) {
+        skip++;
+      }
+      if (!skip && blocks.has(name)) {
+        text += "\n";
+      }
     },
     ontext(chunk) {
-      if (!skip) text += chunk.replace(/\s+/gu, " ");
+      if (!skip) {
+        text += chunk.replace(/\s+/gu, " ");
+      }
     },
     onclosetag(name) {
-      if (hidden.has(name) && skip) skip--;
-      if (!skip && blocks.has(name)) text += "\n";
+      if (hidden.has(name) && skip) {
+        skip--;
+      }
+      if (!skip && blocks.has(name)) {
+        text += "\n";
+      }
     },
   });
   parser.end(source);
@@ -53,6 +63,18 @@ function htmlText(source: string) {
     .map((x) => x.trim())
     .filter(Boolean)
     .join("\n");
+}
+function detectFormat(header: string, mime?: string): DocumentFormat {
+  if (header.startsWith("%PDF-")) {
+    return "pdf";
+  }
+  if (
+    mime === "text/html" ||
+    /^\s*<(?:!doctype html|html|head|body|p|div)\b/i.test(header)
+  ) {
+    return "html";
+  }
+  return mime === "text/markdown" ? "markdown" : "text";
 }
 export async function decodeDocumentValue(
   value: unknown,
@@ -65,16 +87,7 @@ export async function decodeDocumentValue(
       : await bytes(value, options, signal);
   const mime = value instanceof FileRef ? value.mimeType : undefined;
   const header = new TextDecoder().decode(data.subarray(0, 512));
-  const format =
-    options.format ??
-    (header.startsWith("%PDF-")
-      ? "pdf"
-      : mime === "text/html" ||
-          /^\s*<(?:!doctype html|html|head|body|p|div)\b/i.test(header)
-        ? "html"
-        : mime === "text/markdown"
-          ? "markdown"
-          : "text");
+  const format = options.format ?? detectFormat(header, mime);
   let pages: string[];
   if (format === "pdf") {
     const { extractText, getDocumentProxy } = await import("unpdf").catch(
@@ -94,8 +107,9 @@ export async function decodeDocumentValue(
     );
     const doc = await getDocumentProxy(new Uint8Array(data));
     try {
-      if (doc.numPages > integer(options.maxPages ?? 1000, "maxPages", 1))
+      if (doc.numPages > integer(options.maxPages ?? 1000, "maxPages", 1)) {
         throw new RangeError("PDF exceeds maxPages");
+      }
       pages = (await extractText(doc, { mergePages: false })).text;
     } finally {
       await doc.loadingTask.destroy();
@@ -107,20 +121,24 @@ export async function decodeDocumentValue(
   return { kind: "document", format, pages, text: pages.join("\n\n") };
 }
 export function asDocument(value: unknown) {
-  if ((value as DocumentValue)?.kind !== "document")
+  if ((value as DocumentValue)?.kind !== "document") {
     throw new TypeError("Expected a decoded document");
+  }
   return value as DocumentValue;
 }
 export function chunkText(text: string, size = 512, overlap = 0) {
   integer(size, "size", 1);
   integer(overlap, "overlap");
-  if (overlap >= size)
+  if (overlap >= size) {
     throw new RangeError("Chunk overlap must be smaller than chunk size");
+  }
   const chars = [...text],
     chunks: string[] = [];
   for (let start = 0; start < chars.length; start += size - overlap) {
     chunks.push(chars.slice(start, start + size).join(""));
-    if (start + size >= chars.length) break;
+    if (start + size >= chars.length) {
+      break;
+    }
   }
   return chunks;
 }

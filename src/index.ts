@@ -74,6 +74,7 @@ export {
 export {
   readParquet,
   readParquet as read_parquet,
+  toParquetStream,
   writeParquet,
   readArrow,
   intoArrowBatches,
@@ -85,6 +86,8 @@ export {
   writeJson,
   writeCsv,
   type ArrowOptions,
+  type ArrowSource,
+  type ReadArrowOptions,
   type ArrowStreamOptions,
   type WriteArrowOptions,
   type ParquetSource,
@@ -94,6 +97,7 @@ export {
   type WriteLanceOptions,
   type WriteCsvOptions,
   type WriteJsonOptions,
+  type ParquetStreamOptions,
   type WriteParquetOptions,
 } from "./storage.js";
 export {

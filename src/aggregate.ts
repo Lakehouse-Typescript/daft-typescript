@@ -43,18 +43,23 @@ function roundedTotal(units: number, parts: number[], divisor: number) {
     const bits = view.getBigUint64(0);
     const exponent = bits >> 52n;
     let magnitude = bits & (hidden - 1n);
-    if (exponent) magnitude = (magnitude + hidden) << (exponent - 1n);
+    if (exponent) {
+      magnitude = (magnitude + hidden) << (exponent - 1n);
+    }
     integer += part < 0 ? -magnitude : magnitude;
   }
   const negative = integer < 0;
-  if (negative) integer = -integer;
+  if (negative) {
+    integer = -integer;
+  }
   const count = BigInt(divisor);
   const shift = Math.max(0, (integer / count).toString(2).length - 53);
   const step = count << BigInt(shift);
   let significant = integer / step;
   const twiceRemainder = (integer % step) * 2n;
-  if (twiceRemainder > step || (twiceRemainder === step && significant % 2n))
+  if (twiceRemainder > step || (twiceRemainder === step && significant % 2n)) {
     significant++;
+  }
   const result = Number(significant) * 2 ** (shift - 1074);
   return negative ? -result : result;
 }
@@ -97,7 +102,9 @@ class RunningSum {
       }
       const sum = value + small;
       const error = small - (sum - value);
-      if (error !== 0) this.parts[kept++] = error;
+      if (error !== 0) {
+        this.parts[kept++] = error;
+      }
       value = sum;
     }
     if (Math.abs(value) >= UNIT) {
@@ -105,8 +112,12 @@ class RunningSum {
       this.units += sign;
       value -= sign * UNIT;
     }
-    if (value !== 0) this.parts[kept++] = value;
-    if (kept < this.parts.length) this.parts.length = kept;
+    if (value !== 0) {
+      this.parts[kept++] = value;
+    }
+    if (kept < this.parts.length) {
+      this.parts.length = kept;
+    }
   }
 
   // For integer inputs every retained rounding error is itself an integer.
@@ -114,20 +125,29 @@ class RunningSum {
   integerResult() {
     if (this.units === 0 && this.parts.length <= 1) {
       const n = this.parts[0] ?? 0;
-      if (Number.isSafeInteger(n)) return n;
+      if (Number.isSafeInteger(n)) {
+        return n;
+      }
     }
     let total = BigInt(this.units) << 1023n;
-    for (const part of this.parts) total += BigInt(part);
+    for (const part of this.parts) {
+      total += BigInt(part);
+    }
     const n = Number(total);
     return Number.isSafeInteger(n) ? n : total;
   }
 
   result(divisor = 1) {
-    if (this.special !== 0) return this.special;
+    if (this.special !== 0) {
+      return this.special;
+    }
     if (this.units === 0) {
-      if (this.parts.length <= 1) return (this.parts[0] ?? 0) / divisor;
-      if (divisor === 1 && this.parts.length === 2)
+      if (this.parts.length <= 1) {
+        return (this.parts[0] ?? 0) / divisor;
+      }
+      if (divisor === 1 && this.parts.length === 2) {
         return this.parts[0] + this.parts[1];
+      }
       // Running windows finish every row. For ordinary magnitudes, bracket
       // the correction with a generous allowance for its own rounding error.
       // A boundary inside the interval needs the exact integer calculation.
@@ -141,13 +161,17 @@ class RunningSum {
         magnitude <= 2 ** 900
       ) {
         let low = 0;
-        for (let i = 0; i < last; i++) low += this.parts[i];
+        for (let i = 0; i < last; i++) {
+          low += this.parts[i];
+        }
         const residual =
           divisor === 1 ? 0 : divisionRemainder(high, q, divisor);
         const correction = (residual + low) / divisor;
         const margin = magnitude * 2 ** -90;
         const lower = q + (correction - margin);
-        if (lower === q + (correction + margin)) return lower;
+        if (lower === q + (correction + margin)) {
+          return lower;
+        }
       }
     }
     return roundedTotal(this.units, this.parts, divisor);
@@ -162,22 +186,30 @@ export class SqlSum {
   private wide?: bigint;
 
   add(x: unknown) {
-    if (x == null) return;
-    if (typeof x === "bigint") this.wide = (this.wide ?? 0n) + x;
-    else {
+    if (x == null) {
+      return;
+    }
+    if (typeof x === "bigint") {
+      this.wide = (this.wide ?? 0n) + x;
+    } else {
       const n = numberValue(x);
       this.integers &&= Number.isSafeInteger(n);
       (this.numbers ??= new RunningSum()).add(n);
     }
-    if (!this.integers && this.wide !== undefined)
+    if (!this.integers && this.wide !== undefined) {
       throw new TypeError(
         "SQL SUM accepts only safe integer numbers alongside bigint values",
       );
+    }
   }
 
   finish() {
-    if (!this.numbers) return this.wide ?? null;
-    if (!this.integers) return this.numbers.result();
+    if (!this.numbers) {
+      return this.wide ?? null;
+    }
+    if (!this.integers) {
+      return this.numbers.result();
+    }
     const n = this.numbers.integerResult();
     return this.wide === undefined ? n : this.wide + BigInt(n);
   }
@@ -197,7 +229,9 @@ class Moments {
       return;
     }
     const magnitude = Math.abs(value);
-    if (this.scale === 0 && magnitude === 0) return;
+    if (this.scale === 0 && magnitude === 0) {
+      return;
+    }
     if (this.scale === 0 || magnitude > this.scale * 2 ** 450) {
       const scale =
         magnitude >= 2 ** -450 && magnitude <= 2 ** 450
@@ -208,7 +242,9 @@ class Moments {
       this.m2 = this.m2 * ratio * ratio;
       this.scale = scale;
     }
-    if (count === 1) this.origin = value;
+    if (count === 1) {
+      this.origin = value;
+    }
     const centered = value / this.scale - this.origin / this.scale;
     const delta = centered - this.mean;
     this.mean += delta / count;
@@ -217,7 +253,9 @@ class Moments {
 
   result(count: number, ddof: number, stddev: boolean) {
     const variance = this.m2 / (count - ddof);
-    if (!stddev) return variance * this.scale * this.scale;
+    if (!stddev) {
+      return variance * this.scale * this.scale;
+    }
     const deviation = Math.sqrt(variance) * this.scale;
     // Population deviation is bounded by the maximum absolute observation.
     // At that boundary, rounding during rescaling can overflow by one ulp.
@@ -238,8 +276,12 @@ export class Accumulator {
     readonly op: Reduction,
     readonly ddof = 1,
   ) {
-    if (op === "list" || op === "median") this.list = [];
-    if (op === "set" || op === "countDistinct") this.distinct = new Map();
+    if (op === "list" || op === "median") {
+      this.list = [];
+    }
+    if (op === "set" || op === "countDistinct") {
+      this.distinct = new Map();
+    }
   }
   add(x: unknown) {
     this.rows++;
@@ -248,14 +290,18 @@ export class Accumulator {
       return;
     }
     if (this.op === "first") {
-      if (this.rows === 1) this.value = x;
+      if (this.rows === 1) {
+        this.value = x;
+      }
       return;
     }
     if (this.op === "last") {
       this.value = x;
       return;
     }
-    if (x == null) return;
+    if (x == null) {
+      return;
+    }
     this.valid++;
     switch (this.op) {
       case "count":
@@ -273,31 +319,41 @@ export class Accumulator {
         if (
           this.valid === 1 ||
           compare(x, this.value) * (this.op === "max" ? 1 : -1) > 0
-        )
+        ) {
           this.value = x;
+        }
         return;
       case "anyValue":
-        if (this.valid === 1) this.value = x;
+        if (this.valid === 1) {
+          this.value = x;
+        }
         return;
       case "boolAnd":
       case "boolOr": {
         const v = bool(x);
-        this.value =
-          this.valid === 1
-            ? v
-            : this.op === "boolAnd"
-              ? this.value && v
-              : this.value || v;
+        if (this.valid === 1) {
+          this.value = v;
+        } else {
+          this.value =
+            this.op === "boolAnd" ? this.value && v : this.value || v;
+        }
         return;
       }
+      default:
+        this.addNumeric(x);
+    }
+  }
+  private addNumeric(x: unknown) {
+    switch (this.op) {
       case "sum":
       case "mean": {
         if (this.op === "sum" && typeof x === "bigint" && !this.sum) {
           this.value = typeof this.value === "bigint" ? this.value + x : x;
           return;
         }
-        if (typeof this.value === "bigint")
+        if (typeof this.value === "bigint") {
           throw new TypeError("Cannot sum bigint and number values together");
+        }
         (this.sum ??= new RunningSum()).add(numberValue(x));
         return;
       }
@@ -344,7 +400,9 @@ export class Accumulator {
         return this.sum?.result(this.valid) ?? null;
       case "var":
       case "stddev": {
-        if (this.valid <= this.ddof) return null;
+        if (this.valid <= this.ddof) {
+          return null;
+        }
         return this.moments!.result(
           this.valid,
           this.ddof,
@@ -358,23 +416,30 @@ export class Accumulator {
 }
 export function reduce(values: readonly unknown[], op: Reduction, ddof = 1) {
   const state = new Accumulator(op, ddof);
-  for (const x of values) state.add(x);
+  for (const x of values) {
+    state.add(x);
+  }
   return state.finish();
 }
 export function percentile(values: readonly unknown[], fraction: number) {
-  if (!(fraction >= 0 && fraction <= 1))
+  if (!(fraction >= 0 && fraction <= 1)) {
     throw new RangeError("Percentile must be in [0, 1]");
+  }
   const sorted = values
     .filter((x) => x != null)
     .map(numberValue)
     .sort(compare);
-  if (!sorted.length) return null;
+  if (!sorted.length) {
+    return null;
+  }
   const pos = fraction * (sorted.length - 1),
     low = Math.floor(pos);
   const a = sorted[low],
     b = sorted[Math.ceil(pos)],
     weight = pos - low;
-  if (weight === 0 || a === b) return a;
+  if (weight === 0 || a === b) {
+    return a;
+  }
   if (weight === 0.5) {
     const sum = a + b;
     return Number.isFinite(sum) ? sum / 2 : a / 2 + b / 2;

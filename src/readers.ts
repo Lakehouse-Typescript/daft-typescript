@@ -7,7 +7,14 @@ import { Batch, col } from "./expr.js";
 import { DataFrame, fromSource } from "./frame.js";
 import { batches } from "./plan.js";
 import { FileRef, paths, type Paths, type DownloadOptions } from "./files.js";
-import { integer, namesOf, unique, type Context, type Row } from "./core.js";
+import {
+  integer,
+  namesOf,
+  requireColumns,
+  unique,
+  type Context,
+  type Row,
+} from "./core.js";
 import { jsonParser, type JsonNumberOptions } from "./json.js";
 
 export function fromGlobPath(path: Paths) {
@@ -15,9 +22,9 @@ export function fromGlobPath(path: Paths) {
     async function* () {
       for await (const name of paths(path)) {
         const file = new FileRef(name);
-        if (file.remote)
+        if (file.remote) {
           yield { path: name, size: await file.size(), type: "file" };
-        else {
+        } else {
           const info = await stat(name);
           yield {
             path: name,
@@ -34,8 +41,9 @@ export function fromGlobPath(path: Paths) {
 export function readFiles(path: Paths) {
   return fromSource(
     async function* () {
-      for await (const name of paths(path))
+      for await (const name of paths(path)) {
         yield { path: name, file: new FileRef(name) };
+      }
     },
     ["path", "file"],
     "Files",
@@ -78,8 +86,9 @@ export function readText(
           for await (const text of createInterface({
             input: stream,
             crlfDelay: Infinity,
-          }))
+          })) {
             yield { ...info, text };
+          }
         } finally {
           stream.destroy();
         }
@@ -97,13 +106,23 @@ export interface CsvOptions {
   nullValues?: string[];
 }
 function parseValue(s: string, options: CsvOptions): unknown {
-  if ((options.nullValues ?? [""]).includes(s)) return null;
-  if (options.inferTypes === false) return s;
-  if (s === "true" || s === "false") return s === "true";
+  if ((options.nullValues ?? [""]).includes(s)) {
+    return null;
+  }
+  if (options.inferTypes === false) {
+    return s;
+  }
+  if (s === "true" || s === "false") {
+    return s === "true";
+  }
   if (/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(s)) {
     const v = Number(s);
-    if (Number.isFinite(v) && (!Number.isInteger(v) || Number.isSafeInteger(v)))
+    if (
+      Number.isFinite(v) &&
+      (!Number.isInteger(v) || Number.isSafeInteger(v))
+    ) {
       return v;
+    }
   }
   return s;
 }
@@ -121,9 +140,13 @@ async function* csvText(input: Readable, name: string) {
     }
   }
   for await (let bytes of input as AsyncIterable<Uint8Array>) {
-    if (!bytes.length) continue;
+    if (!bytes.length) {
+      continue;
+    }
     if (!decoder) {
-      if (prefix) bytes = Buffer.concat([prefix, bytes]);
+      if (prefix) {
+        bytes = Buffer.concat([prefix, bytes]);
+      }
       if (bytes.length === 1 && bytes[0] === 0xff) {
         prefix = bytes;
         continue;
@@ -132,68 +155,104 @@ async function* csvText(input: Readable, name: string) {
       decoder = new TextDecoder(utf16 ? "utf-16le" : "utf-8", { fatal: true });
     }
     const text = decode(bytes);
-    if (text) yield text;
+    if (text) {
+      yield text;
+    }
   }
-  if (!decoder && prefix) throw new SyntaxError(`Invalid UTF-8 in ${name}`);
-  if (decoder) decode();
+  if (!decoder && prefix) {
+    throw new SyntaxError(`Invalid UTF-8 in ${name}`);
+  }
+  if (decoder) {
+    decode();
+  }
+}
+
+function csvColumns(record: string[], options: CsvOptions, names?: string[]) {
+  if (options.header === false) {
+    return names ?? record.map((_, i) => "column_" + (i + 1));
+  }
+  if (!names) {
+    return unique(record);
+  }
+  if (
+    record.length !== names.length ||
+    (!options.columns && record.some((n, i) => n !== names[i]))
+  ) {
+    throw new Error("CSV headers differ");
+  }
+  return names;
+}
+
+async function* csvRecords(name: string, options: CsvOptions, ctx: Context) {
+  const input = source(name, ctx.signal);
+  const text = Readable.from(csvText(input, name));
+  const parser = parse({
+    delimiter: options.delimiter ?? ",",
+    skip_empty_lines: true,
+  });
+  text.on("error", (err) => parser.destroy(err)).pipe(parser);
+  try {
+    yield* parser as AsyncIterable<string[]>;
+  } finally {
+    parser.destroy();
+    text.destroy();
+    input.destroy();
+  }
 }
 
 export function readCsv(path: Paths, options: CsvOptions = {}) {
   return new DataFrame({
     label: "CSV scan",
     parents: [],
-    async *run(ctx) {
+    async *run(ctx, remaining = Infinity) {
       let names = options.columns && unique(options.columns);
+      let selected = ctx.projection ?? names;
       let sent = false;
       for await (const name of paths(path)) {
-        const input = source(name, ctx.signal);
-        const text = Readable.from(csvText(input, name));
-        const parser = parse({
-          delimiter: options.delimiter ?? ",",
-          skip_empty_lines: true,
-        });
-        text.on("error", (err) => parser.destroy(err)).pipe(parser);
-        let first = true,
-          buffer: Row[] = [];
-        try {
-          for await (const record of parser as AsyncIterable<string[]>) {
-            if (first) {
-              first = false;
-              if (options.header !== false) {
-                names ??= unique(record);
-                if (
-                  record.length !== names.length ||
-                  (!options.columns && record.some((n, i) => n !== names![i]))
-                )
-                  throw new Error("CSV headers differ");
-                continue;
-              }
-              names ??= record.map((_, i) => "column_" + (i + 1));
+        let indices: number[] | undefined;
+        let buffer: Row[] = [];
+        for await (const record of csvRecords(name, options, ctx)) {
+          if (!indices) {
+            names = csvColumns(record, options, names);
+            selected ??= names;
+            requireColumns(names, selected);
+            const positions = new Map(names.map((n, i) => [n, i]));
+            indices = selected.map((n) => positions.get(n)!);
+            if (ctx.schemaOnly) {
+              yield new Batch(selected, [], ctx);
+              return;
             }
-            if (record.length !== names!.length)
-              throw new Error("CSV field count differs from schema");
-            buffer.push(
-              Object.fromEntries(
-                names!.map((n, i) => [n, parseValue(record[i], options)]),
-              ),
-            );
-            if (buffer.length === ctx.batchSize) {
-              yield new Batch(names!, buffer, ctx);
-              sent = true;
-              buffer = [];
+            if (options.header !== false) {
+              continue;
             }
           }
-          if (buffer.length || (!sent && names)) {
-            yield new Batch(names!, buffer, ctx);
+          if (record.length !== names!.length) {
+            throw new Error("CSV field count differs from schema");
+          }
+          buffer.push(
+            Object.fromEntries(
+              indices.map((i) => [names![i], parseValue(record[i], options)]),
+            ),
+          );
+          remaining--;
+          if (buffer.length === ctx.batchSize || remaining === 0) {
+            yield new Batch(selected!, buffer, ctx);
+            if (!remaining) {
+              return;
+            }
             sent = true;
+            buffer = [];
           }
-        } finally {
-          parser.destroy();
-          text.destroy();
-          input.destroy();
+        }
+        if (buffer.length) {
+          yield new Batch(selected!, buffer, ctx);
+          sent = true;
         }
       }
-      if (!sent) yield new Batch(names ?? [], [], ctx);
+      if (!sent) {
+        requireColumns(names ?? [], selected ?? []);
+        yield new Batch(selected ?? [], [], ctx);
+      }
     },
   });
 }
@@ -218,21 +277,27 @@ async function* jsonLines(input: Readable) {
           continue;
         }
       }
-      if (byte !== 10 && byte !== 13) continue;
+      if (byte !== 10 && byte !== 13) {
+        continue;
+      }
       const tail = chunk.subarray(start, i);
       yield pieces.length ? Buffer.concat([...pieces, tail]) : tail;
       pieces = [];
       afterCR = byte === 13;
       start = i + 1;
     }
-    if (start < chunk.length) pieces.push(chunk.subarray(start));
+    if (start < chunk.length) {
+      pieces.push(chunk.subarray(start));
+    }
   }
-  if (pieces.length) yield Buffer.concat(pieces);
+  if (pieces.length) {
+    yield Buffer.concat(pieces);
+  }
 }
 
 export function readJson(path: Paths, options: JsonOptions = {}) {
   const parseJson = jsonParser(options);
-  if (options.format === "array")
+  if (options.format === "array") {
     return new DataFrame({
       label: "JSON array scan",
       parents: [],
@@ -247,12 +312,17 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
             throw new SyntaxError(`Invalid UTF-8 in ${name}`, { cause });
           }
           const data = parseJson(text);
-          if (!Array.isArray(data)) throw new Error("Expected a JSON array");
-          for (const item of data) rows.push(item);
+          if (!Array.isArray(data)) {
+            throw new Error("Expected a JSON array");
+          }
+          for (const item of data) {
+            rows.push(item);
+          }
         }
         yield* batches(rows, ctx, options.columns ?? namesOf(rows));
       },
     });
+  }
   async function* lines(ctx: Context) {
     for await (const name of paths(path)) {
       const input = source(name, ctx.signal);
@@ -272,8 +342,12 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
               cause,
             });
           }
-          if (i === 1 && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
-          if (!line.trim()) continue;
+          if (i === 1 && line.charCodeAt(0) === 0xfeff) {
+            line = line.slice(1);
+          }
+          if (!line.trim()) {
+            continue;
+          }
           try {
             yield parseJson(line) as Row;
           } catch (error) {
@@ -290,8 +364,8 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
   return new DataFrame({
     label: "JSON lines scan",
     parents: [],
-    names: options.columns,
-    async *run(ctx) {
+    names: options.columns && unique(options.columns),
+    async *run(ctx, maxRows) {
       const source = lines(ctx);
       const sample: Row[] = [];
       const count = options.columns
@@ -300,24 +374,30 @@ export function readJson(path: Paths, options: JsonOptions = {}) {
       try {
         for (let i = 0; i < count; i++) {
           const next = await source.next();
-          if (next.done) break;
+          if (next.done) {
+            break;
+          }
           sample.push(next.value);
         }
         const names = unique(options.columns ?? namesOf(sample));
         async function* rows() {
           yield* sample;
           for await (const row of source) {
-            if (!options.columns)
+            if (!options.columns) {
               for (const name of namesOf([row])) {
-                if (!names.includes(name))
+                if (!names.includes(name)) {
                   throw new Error(
                     `Unexpected field "${name}". Increase inferRows or supply columns.`,
                   );
+                }
               }
+            }
             yield row;
           }
         }
-        yield* batches(rows(), ctx, names);
+        const selected = ctx.projection ?? names;
+        requireColumns(names, selected);
+        yield* batches(rows(), ctx, selected, maxRows);
       } finally {
         await source.return(undefined);
       }

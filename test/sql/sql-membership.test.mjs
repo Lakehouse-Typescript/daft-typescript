@@ -31,8 +31,9 @@ test("SQL membership agrees with SQLite for exact IDs, NULL and row expressions"
       ),
     );
   const report = sql(query, { orders });
-  for (const batchSize of [1, 3, 64])
+  for (const batchSize of [1, 3, 64]) {
     assert.deepEqual(await report.collect({ batchSize }), expected);
+  }
 });
 
 test("IN and NOT IN share SQL equality in filters, grouping and aliases", async () => {

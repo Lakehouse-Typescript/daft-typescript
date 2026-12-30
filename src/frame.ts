@@ -2,17 +2,10 @@ import {
   asColumns,
   bool,
   context,
-  integer,
-  key,
-  namesOf,
-  project,
   requireColumns,
-  rowsFromColumns,
-  unique,
   type Columns,
   type ExecutionOptions,
   type Field,
-  type MaybePromise,
   type Row,
   type SortOptions,
 } from "./core.js";
@@ -24,24 +17,19 @@ import {
   countRows,
   exprs,
   lit,
-  refs,
   type Column,
   type Selection,
 } from "./expr.js";
 import {
-  aggregatePlan,
-  batches,
   cachePlan,
   explain,
   materialize,
-  scan,
   resolveColumns,
+  schemaNames,
   selectPlan,
   slicePlan,
-  split,
   transform,
   type Plan,
-  type Source,
 } from "./plan.js";
 import { sortPlan } from "./sort.js";
 import {
@@ -54,11 +42,11 @@ import {
   asOfPlan,
   type AsOfOptions,
   explodePlan,
-  groupPlan,
   joinPlan,
   pivotPlan,
   samplePlan,
   setPlan,
+  unpivotPlan,
   type ExplodeOptions,
   type JoinOptions,
   type PivotLabel,
@@ -71,10 +59,12 @@ import {
   writeCsv,
   writeJson,
   writeLance,
+  toParquetStream,
   writeParquet,
   type WriteCsvOptions,
   type WriteJsonOptions,
   type WriteLanceOptions,
+  type ParquetStreamOptions,
   type WriteParquetOptions,
   type ArrowOptions,
   type ArrowStreamOptions,
@@ -82,35 +72,43 @@ import {
 } from "./storage.js";
 import type { Reduction } from "./aggregate.js";
 import { inspectFields, profilePlan } from "./profile.js";
-import type { Table, RecordBatch } from "arrow-typescript";
+import { GroupedDataFrame, columnReduction } from "./frame/groups.js";
+import {
+  fromColumns,
+  fromRows,
+  type RowOf,
+  type Normalize,
+} from "./frame/sources.js";
+import {
+  distinctPlan,
+  mapPlan,
+  type BatchMapper,
+  type MapOptions,
+} from "./frame/operations.js";
+export {
+  fromRows,
+  fromColumns,
+  fromArrow,
+  range,
+  fromSource,
+} from "./frame/sources.js";
+export { GroupedDataFrame } from "./frame/groups.js";
+export type { BatchMapper, MapOptions } from "./frame/operations.js";
 
 function expressions(items: readonly Selection[]) {
   const list = exprs(items);
-  if (!list.length) throw new Error("Expected at least one expression");
+  if (!list.length) {
+    throw new Error("Expected at least one expression");
+  }
   return list;
 }
 function list<T>(items: T | readonly T[]): readonly T[] {
   return Array.isArray(items) ? items : [items as T];
 }
 export type ColumnMap = Record<string, unknown>;
-export type BatchMapper = (
-  rows: Row[],
-  signal?: AbortSignal,
-) => MaybePromise<readonly Row[]>;
-export interface MapOptions {
-  columns?: string[];
-  batchSize?: number;
-  concurrency?: number;
-}
-
-type Normalize<V> = undefined extends V ? Exclude<V, undefined> | null : V;
-type RowOf<T extends object> = {
-  [K in keyof T as K extends string ? K : never]-?: Normalize<T[K]>;
-};
 type QueryRecord<R extends object> = [R] extends [readonly unknown[]]
   ? Row
   : RowOf<R>;
-type Cells<T extends Columns> = { [K in keyof T]: Normalize<T[K][number]> };
 type Added<F extends ColumnMap> = {
   [K in keyof F]: F[K] extends Expr<infer V> ? V | null : Normalize<F[K]>;
 };
@@ -152,13 +150,18 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   }
   rename(mapping: Record<string, string>) {
     return new DataFrame(
-      resolveColumns(this.plan, "Rename", (input, names) => {
-        requireColumns(names, Object.keys(mapping));
-        const fields = names.map((n) =>
-          Object.hasOwn(mapping, n) ? col(n).alias(mapping[n]) : col(n),
-        );
-        return { ...selectPlan(input, fields, "columns"), label: "Rename" };
-      }),
+      resolveColumns(
+        this.plan,
+        "Rename",
+        (input, names) => {
+          requireColumns(names, Object.keys(mapping));
+          const fields = names.map((n) =>
+            Object.hasOwn(mapping, n) ? col(n).alias(mapping[n]) : col(n),
+          );
+          return { ...selectPlan(input, fields, "columns"), label: "Rename" };
+        },
+        { forwardLimit: true },
+      ),
     );
   }
   withColumnRenamed(before: string, after: string) {
@@ -168,21 +171,27 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     const remove = items.flat();
     const label = `Exclude [${remove.join(", ")}]`;
     return new DataFrame(
-      resolveColumns(this.plan, label, (input, names) => {
-        requireColumns(names, remove);
-        const fields = names
-          .filter((n) => !remove.includes(n))
-          .map((n) => col(n));
-        return { ...selectPlan(input, fields, "columns"), label };
-      }),
+      resolveColumns(
+        this.plan,
+        label,
+        (input, names) => {
+          requireColumns(names, remove);
+          const fields = names
+            .filter((n) => !remove.includes(n))
+            .map((n) => col(n));
+          return { ...selectPlan(input, fields, "columns"), label };
+        },
+        { forwardLimit: true },
+      ),
     );
   }
   drop(...items: string[]) {
     return this.exclude(...items);
   }
   filter(predicate: Expr) {
-    if (predicate.scope === "aggregate")
+    if (predicate.scope === "aggregate") {
       throw new Error("Expected a row predicate");
+    }
     return new DataFrame<T>(
       transform(
         this.plan,
@@ -250,42 +259,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     );
   }
   distinct(...on: Selection[]) {
-    const keys = exprs(on),
-      parent = this.plan;
-    const global = keys.some(
-      (e) => e.scope === "window" || e.scope === "aggregate",
-    );
-    return new DataFrame<T>({
-      label: "Distinct",
-      parents: [parent],
-      names: parent.names,
-      async *run(ctx) {
-        const seen = new Set<string>();
-        const projection =
-          keys.length && ctx.projection
-            ? [...new Set([...ctx.projection, ...refs(keys)])]
-            : undefined;
-        const input = { ...ctx, projection };
-        const source =
-          global && !ctx.schemaOnly
-            ? [await materialize(parent, input)]
-            : parent.run(input);
-        for await (const b of source) {
-          if (ctx.schemaOnly) {
-            yield new Batch(b.names, [], ctx);
-            return;
-          }
-          const vectors = await b.vectors(keys);
-          const rows = b.rows.filter((row, i) => {
-            const k = key(keys.length ? vectors.map((v) => v[i]) : row);
-            if (seen.has(k)) return false;
-            seen.add(k);
-            return true;
-          });
-          yield* split(new Batch(b.names, rows, ctx), ctx);
-        }
-      },
-    });
+    return new DataFrame<T>(distinctPlan(this.plan, exprs(on)));
   }
   dropDuplicates(...on: Selection[]) {
     return this.distinct(...on);
@@ -341,8 +315,9 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   }
   agg(...items: (Expr | readonly Expr[])[]) {
     const aggs = items.flat();
-    if (!aggs.length || aggs.some((e) => e.scope !== "aggregate"))
+    if (!aggs.length || aggs.some((e) => e.scope !== "aggregate")) {
       throw new Error("Expected aggregate expressions");
+    }
     return this.select(aggs);
   }
   private reduceColumns(op: Reduction, items: Selection[]) {
@@ -374,27 +349,8 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     variableName = "variable",
     valueName = "value",
   ) {
-    const keep = list(ids),
-      melt = list(values);
     return new DataFrame(
-      transform(this.plan, "Unpivot", async (b, ctx) => {
-        requireColumns(b.names, [...keep, ...melt]);
-        const cols = melt.length
-          ? melt
-          : b.names.filter((n) => !keep.includes(n));
-        const names = unique([...keep, variableName, valueName]);
-        return new Batch(
-          names,
-          b.rows.flatMap((r) =>
-            cols.map((n) => ({
-              ...project(r, keep),
-              [variableName]: n,
-              [valueName]: r[n],
-            })),
-          ),
-          ctx,
-        );
-      }),
+      unpivotPlan(this.plan, list(ids), list(values), variableName, valueName),
     );
   }
   pivot(
@@ -409,50 +365,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     );
   }
   mapBatches(fn: BatchMapper, options: MapOptions = {}) {
-    const parent = this.plan;
-    const concurrency = integer(options.concurrency ?? 1, "concurrency", 1);
-    return new DataFrame({
-      label: "MapBatches",
-      parents: [parent],
-      names: options.columns,
-      async *run(ctx) {
-        const input = {
-          ...ctx,
-          batchSize: integer(
-            options.batchSize ?? ctx.batchSize,
-            "batchSize",
-            1,
-          ),
-          projection: undefined,
-        };
-        let names = options.columns && unique(options.columns),
-          sent = false;
-        const queue: Promise<readonly Row[]>[] = [];
-        async function* flush() {
-          const rows = await queue.shift()!;
-          if (!Array.isArray(rows))
-            throw new Error("Batch mapper must return an array of rows");
-          if (!rows.length) return;
-          names ??= unique(namesOf(rows));
-          if (!options.columns) requireColumns(names, namesOf(rows));
-          sent = true;
-          yield* batches(rows, ctx, names);
-        }
-        try {
-          for await (const b of parent.run(input)) {
-            if (!b.rows.length) continue;
-            const pending = Promise.resolve(fn(b.rows, ctx.signal));
-            pending.catch(() => {});
-            queue.push(pending);
-            if (queue.length >= concurrency) yield* flush();
-          }
-          while (queue.length) yield* flush();
-          if (!sent) yield new Batch(names ?? [], [], ctx);
-        } finally {
-          await Promise.allSettled(queue);
-        }
-      },
-    });
+    return new DataFrame(mapPlan(this.plan, fn, options));
   }
   pipe<R>(fn: (frame: DataFrame) => R): R {
     return fn(this);
@@ -500,8 +413,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     return this.toColumns(options);
   }
   async columnNames() {
-    const b = await materialize(this.limit(0).plan);
-    return [...b.names];
+    return [...(await schemaNames(this.plan, context()))];
   }
   async schema(options?: ExecutionOptions): Promise<Field[]> {
     const fields = await inspectFields(this.plan, context(options));
@@ -514,8 +426,13 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     return new DataFrame(profilePlan(this.plan, true));
   }
   async countRows(options?: ExecutionOptions) {
+    const ctx = { ...context(options), projection: [] };
     let n = 0;
-    for await (const batch of this.intoBatches(options)) n += batch.length;
+    for await (const batch of this.plan.run(ctx)) {
+      ctx.signal?.throwIfAborted();
+      n += batch.rows.length;
+    }
+    ctx.signal?.throwIfAborted();
     return n;
   }
   async head(n = 8) {
@@ -542,6 +459,9 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   writeJson(path: string, options?: WriteJsonOptions) {
     return writeJson(this, path, options);
   }
+  toParquetStream(options: ParquetStreamOptions) {
+    return toParquetStream(this, options);
+  }
   writeParquet(path: string, options?: WriteParquetOptions) {
     return writeParquet(this, path, options);
   }
@@ -565,173 +485,15 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   }
 }
 
-function columnReduction(
-  parent: Plan,
-  keys: Expr[],
-  op: Reduction,
-  items: Selection[],
-): DataFrame {
-  const columns = exprs(items);
-  const build = (input: Plan, selected: Expr[]) => {
-    const aggs = selected.map((e) => e.reduce(op));
-    return keys.length
-      ? groupPlan(input, keys, aggs)
-      : aggregatePlan(input, [], aggs);
-  };
-  if (columns.length) return new DataFrame(build(parent, columns));
-  const all = (names: string[]) =>
-    names.filter((n) => !keys.some((k) => k.name === n)).map((n) => col(n));
-  return new DataFrame(
-    resolveColumns(parent, op + " [all values]", (input, names) =>
-      build(input, all(names)),
-    ),
-  );
-}
-export class GroupedDataFrame {
-  constructor(
-    private frame: DataFrame,
-    private keys: Expr[],
-  ) {}
-  agg(...items: (Expr | readonly Expr[])[]) {
-    return new DataFrame(groupPlan(this.frame.plan, this.keys, items.flat()));
-  }
-  private reduceColumns(op: Reduction, items: Selection[]) {
-    return columnReduction(this.frame.plan, this.keys, op, items);
-  }
-  count(...items: Selection[]) {
-    return this.reduceColumns("count", items);
-  }
-  countRows() {
-    return this.agg(countRows());
-  }
-  sum(...items: Selection[]) {
-    return this.reduceColumns("sum", items);
-  }
-  mean(...items: Selection[]) {
-    return this.reduceColumns("mean", items);
-  }
-  min(...items: Selection[]) {
-    return this.reduceColumns("min", items);
-  }
-  max(...items: Selection[]) {
-    return this.reduceColumns("max", items);
-  }
-}
 export const fromQueryResult = DataFrame.fromQueryResult;
 /** Open a fresh query cursor for each execution of the plan. */
 export function fromQueryStream<R extends object>(open: QueryOpener<R>) {
   return new DataFrame<QueryRecord<R>>(queryStreamPlan(open));
 }
-export function fromRows<R extends object>(
-  rows: readonly R[],
-): DataFrame<RowOf<R>>;
-export function fromRows(
-  rows: readonly object[],
-  columns: readonly string[],
-): DataFrame;
-export function fromRows(
-  input: readonly object[],
-  columns?: readonly string[],
-): DataFrame {
-  const rows = input as readonly Row[];
-  const names = unique(columns ?? namesOf(rows));
-  const data = rows.map((r) => project(r, names));
-  return new DataFrame(
-    scan(`Rows (${data.length}) [${names.join(", ")}]`, () => data, names),
-  );
-}
-export function fromColumns<C extends Columns>(
-  columns: C,
-): DataFrame<Cells<C>> {
-  const names = unique(Object.keys(columns));
-  const n = integer(Object.values(columns)[0]?.length ?? 0, "column length");
-  if (names.some((k) => columns[k].length !== n))
-    throw new Error("Columns must have equal lengths");
-  // Snapshot the inputs once. Build rows only for the requested columns and batches.
-  const data = new Map(
-    names.map((name) => {
-      const values = columns[name];
-      return [
-        name,
-        Array.isArray(values)
-          ? values.slice()
-          : Array.from({ length: n }, (_, i) => values[i]),
-      ] as const;
-    }),
-  );
-  return new DataFrame<Cells<C>>({
-    label: `Rows (${n}) [${names.join(", ")}]`,
-    names,
-    parents: [],
-    async *run(ctx) {
-      const selected = ctx.projection ?? names;
-      if (ctx.projection) requireColumns(names, selected);
-      if (!n || ctx.schemaOnly) {
-        yield new Batch(selected, [], ctx);
-        return;
-      }
-      const inputs = selected.map((name) => data.get(name)!);
-      for (let start = 0; start < n; start += ctx.batchSize) {
-        ctx.signal?.throwIfAborted();
-        const stop = Math.min(start + ctx.batchSize, n);
-        yield new Batch(
-          selected,
-          rowsFromColumns(selected, inputs, start, stop),
-          ctx,
-        );
-      }
-    },
-  });
-}
-export function fromArrow(table: Table | RecordBatch) {
-  return fromRows(
-    table.toArray(),
-    table.schema.fields.map((f) => f.name),
-  );
-}
-export function fromSource(
-  source: Source,
-  columns?: readonly string[],
-  label = "Source",
-) {
-  return new DataFrame(scan(label, source, columns));
-}
-export function range<K extends string = "id">(
-  start: number,
-  end?: number,
-  step = 1,
-  column: K = "id" as K,
-): DataFrame<Record<K, number>> {
-  const stop = end ?? start,
-    first = end == null ? 0 : start;
-  if (![first, stop, step].every(Number.isSafeInteger) || !step)
-    throw new RangeError("Expected integral bounds and a nonzero step");
-  const names = unique([column]);
-  return new DataFrame<Record<K, number>>({
-    label: "Range",
-    names,
-    parents: [],
-    async *run(ctx) {
-      let next = first;
-      const more = () => (step > 0 ? next < stop : next > stop);
-      if (ctx.schemaOnly || !more()) {
-        yield new Batch(names, [], ctx);
-        return;
-      }
-      while (more()) {
-        ctx.signal?.throwIfAborted();
-        const rows: Row[] = [];
-        while (rows.length < ctx.batchSize && more()) {
-          rows.push({ [column]: next });
-          next += step;
-        }
-        yield new Batch(names, rows, ctx);
-      }
-    },
-  });
-}
 export function concat(frames: readonly DataFrame[]) {
-  if (!frames.length) throw new Error("Expected DataFrames");
+  if (!frames.length) {
+    throw new Error("Expected DataFrames");
+  }
   return frames.reduce((a, b) => a.concat(b));
 }
 export function aggregate(op: Reduction, input: Column) {

@@ -149,9 +149,10 @@ test("empty inputs, non-finite numbers and wide integers keep their distinct sem
   for (const values of [
     [1n, 2],
     [1, 2n],
-  ])
+  ]) {
     await assert.rejects(
       fromColumns({ x: values }).agg(x.sum()).collect(),
       /number/,
     );
+  }
 });

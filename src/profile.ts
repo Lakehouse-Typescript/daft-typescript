@@ -37,8 +37,12 @@ class Summary extends FieldInference {
       return;
     }
     (this.distinct ??= new Set()).add(key(value));
-    if (this.min == null || compare(value, this.min) < 0) this.min = value;
-    if (this.max == null || compare(value, this.max) > 0) this.max = value;
+    if (this.min == null || compare(value, this.min) < 0) {
+      this.min = value;
+    }
+    if (this.max == null || compare(value, this.max) > 0) {
+      this.max = value;
+    }
   }
 
   row() {
@@ -61,8 +65,11 @@ export async function inspectFields(plan: Plan, ctx: Context, summary = false) {
     fields ??= batch.names.map((name) =>
       summary ? new Summary(name) : new FieldInference(name),
     );
-    for (const row of batch.rows)
-      for (const field of fields) field.add(row[field.name]);
+    for (const row of batch.rows) {
+      for (const field of fields) {
+        field.add(row[field.name]);
+      }
+    }
   }
   return fields ?? [];
 }

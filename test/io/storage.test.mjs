@@ -110,7 +110,9 @@ test("existing files survive failed streaming writes and collisions", async (t) 
   await writeFile(p("out"), "existing");
   await assert.rejects(range(10).writeJson(p("out")), /EEXIST/);
   const bad = fromSource(function* () {
-    for (let n = 0; n < 300; n++) yield { n };
+    for (let n = 0; n < 300; n++) {
+      yield { n };
+    }
     throw Error("mid-stream");
   });
   await assert.rejects(

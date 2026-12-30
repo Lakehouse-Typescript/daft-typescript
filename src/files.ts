@@ -20,14 +20,19 @@ export async function* paths(patterns: Paths) {
       continue;
     }
     const path = localPath(pattern);
-    if (!/[*?\[{}]/.test(path)) {
+    if (!/[*?[{}]/.test(path)) {
       yield path;
       continue;
     }
     const found: string[] = [];
-    for await (const file of glob(path))
-      if ((await stat(file)).isFile()) found.push(file);
-    if (!found.length) throw new Error(`No files matched ${pattern}`);
+    for await (const file of glob(path)) {
+      if ((await stat(file)).isFile()) {
+        found.push(file);
+      }
+    }
+    if (!found.length) {
+      throw new Error(`No files matched ${pattern}`);
+    }
     yield* found.sort();
   }
 }
@@ -69,9 +74,13 @@ export class FileRef {
     return /^https?:\/\//i.test(this.path);
   }
   async size(signal?: AbortSignal) {
-    if (!this.remote) return (await stat(localPath(this.path))).size;
+    if (!this.remote) {
+      return (await stat(localPath(this.path))).size;
+    }
     const res = await fetch(this.path, { method: "HEAD", signal });
-    if (!res.ok) throw new Error(`HTTP ${res.status} reading file metadata`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} reading file metadata`);
+    }
     const n = res.headers.get("content-length");
     return n == null ? null : Number(n);
   }
@@ -85,13 +94,17 @@ export class FileRef {
       : timeout;
     signal.throwIfAborted();
     function check(n: number) {
-      if (n > limit) throw new RangeError(`File exceeds maxBytes (${limit})`);
+      if (n > limit) {
+        throw new RangeError(`File exceeds maxBytes (${limit})`);
+      }
     }
     if (!this.remote) {
       const handle = await open(localPath(this.path), "r");
       try {
         const info = await handle.stat();
-        if (!info.isFile()) throw new Error("Expected a regular file");
+        if (!info.isFile()) {
+          throw new Error("Expected a regular file");
+        }
         check(info.size);
         const data = new Uint8Array(info.size);
         let read = 0;
@@ -103,7 +116,9 @@ export class FileRef {
             data.length - read,
             read,
           );
-          if (!bytesRead) throw new Error("File truncated while reading");
+          if (!bytesRead) {
+            throw new Error("File truncated while reading");
+          }
           read += bytesRead;
         }
         return data;
@@ -122,12 +137,13 @@ export class FileRef {
     }
     const chunks: Uint8Array[] = [];
     let n = 0;
-    if (res.body)
+    if (res.body) {
       for await (const part of res.body) {
         n += part.length;
         check(n);
         chunks.push(part);
       }
+    }
     return new Uint8Array(Buffer.concat(chunks, n));
   }
 }
@@ -141,8 +157,12 @@ export async function bytes(
   options: DownloadOptions = {},
   signal?: AbortSignal,
 ): Promise<Uint8Array> {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (value instanceof Uint8Array) {
+    return value;
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value);
+  }
   return asFile(value).read({
     ...options,
     signal:

@@ -94,8 +94,9 @@ test("each clipped window agrees with reducing its own slice", async () => {
 
 test("running frames retain independent list results and validate row bounds", async () => {
   const x = col("id");
-  for (const rows of [[], [1], [0, 1, 2], [undefined, 1], [0.5, 1], [2, 1]])
+  for (const rows of [[], [1], [0, 1, 2], [undefined, 1], [0.5, 1], [2, 1]]) {
     assert.throws(() => x.sum().over({ rows }), /window bounds/);
+  }
   const { id } = await range(4)
     .select(x.listAgg().over({ rows: [null, -1] }))
     .toColumns();

@@ -180,7 +180,9 @@ test("SQL three-valued logic and lazy CASE branches", async () => {
   const parsed = when(
     col("y").lt(3),
     col("y").map((n) => {
-      if (n >= 3) throw Error("unused");
+      if (n >= 3) {
+        throw Error("unused");
+      }
       return n;
     }),
   ).otherwise("skip");
@@ -427,8 +429,9 @@ test("concurrent scalar and batch functions bound work, hold order and validate 
 test("ranges stream exact batches across empty, descending and large bounds", async () => {
   const descending = range(8, -2, -2, "v");
   const chunks = [];
-  for await (const b of descending.intoBatches({ batchSize: 2 }))
+  for await (const b of descending.intoBatches({ batchSize: 2 })) {
     chunks.push(b);
+  }
   assert.deepEqual(chunks, [
     [{ v: 8 }, { v: 6 }],
     [{ v: 4 }, { v: 2 }],
@@ -473,7 +476,9 @@ test("batch projections preserve nulls, column order and fresh row objects", asy
 test("cancellation and cache retry", async () => {
   let attempts = 0;
   const df = fromSource(function* () {
-    if (++attempts === 1) throw Error("transient");
+    if (++attempts === 1) {
+      throw Error("transient");
+    }
     yield { x: 1 };
   }).cache();
   await assert.rejects(df.collect(), /transient/);
@@ -598,7 +603,7 @@ test("bounded multi-key sort keeps stable ties and agrees with full sorting acro
   for (const desc of [
     [true, false],
     [false, true],
-  ])
+  ]) {
     for (const nullsFirst of [false, true]) {
       const plan = source.sort(["k", "j"], { desc, nullsFirst });
       const all = await plan.collect();
@@ -608,6 +613,7 @@ test("bounded multi-key sort keeps stable ties and agrees with full sorting acro
         assert.deepEqual(await top.collect({ batchSize: 9 }), all.slice(0, n));
       }
     }
+  }
 });
 test("a global sort respects subsequent batch bounds and projections across filters", async () => {
   let peak = 0;

@@ -42,6 +42,15 @@ const preview = range(2).concat(range(2, 1_000_000)).limit(3);
 console.log(await preview.toColumns()); // { id: [0, 1, 2] }
 ```
 
+Use `columnNames()` to inspect the output fields and `countRows()` to count records. Both can skip unused expressions. For example, counting image paths can run before any images are decoded. Keep required side effects in a consumer such as a `for await` loop.
+
+For ordered pages, put the sort before the projection. This example keeps the best 15 candidates and returns five rows. Use `explain()` to see the `Top 15` step.
+
+```ts
+const page = range(1_000_000).sort("id", true).select("id").offset(10).limit(5);
+console.log(await page.toColumns()); // { id: [999989, 999988, 999987, 999986, 999985] }
+```
+
 ## Read JSON identifiers
 
 `readJson` and `col("payload").str.json()` keep plain integer tokens outside JavaScript’s safe integer range as `bigint`, including nested values. The numeric keys `9007199254740992` and `9007199254740993` form separate groups. Quoted IDs stay strings. Safe integers, decimals and exponent notation use JavaScript numbers.
@@ -63,11 +72,48 @@ console.log(await report.collect());
 
 The explicit selection gives the join both sets of column names. It reads the requested output fields and the join keys, leaving `note` in the source. Shared keys on full and right joins also carry the values from unmatched right rows.
 
+### Preview an Arrow IPC file
+
+For local IPC files and positioned readers, `readArrow` opens the footer index and fetches selected columns from the record batches a preview needs. Paths and byte views also accept IPC streams, which the reader loads as a complete table.
+
+```ts
+import { Operator } from "opendal-typescript";
+import { tableFromRows, tableToIPC } from "arrow-typescript";
+import { readArrow } from "daft-typescript";
+
+const store = new Operator("memory");
+try {
+  const orders = tableFromRows([
+    { id: 1, amount: 10 },
+    { id: 2, amount: 15 },
+  ]);
+  await store.write("orders.arrow", tableToIPC(orders, "file"));
+  const source = await store.openRangeSource("orders.arrow");
+  const frame = readArrow(source, { maxConcurrentReads: 2 });
+  console.log(await frame.columnNames()); // ["id", "amount"]
+  console.log(await frame.select("id").head(1)); // [{ id: 1 }]
+} finally {
+  await store.close();
+}
+```
+
+A positioned reader supplies a numeric `size` in bytes and either `readRange(offset, length, signal?)` or `readAt(offset, length, signal?)`. Return exactly `length` bytes as a stable `Uint8Array` or a promise for one. The caller owns the reader and keeps it open across actions. Daft closes local file handles after each action.
+
+Pass `signal` to `readArrow` for the lifetime of the scan or to `collect` for a single action. Use `maxMetadataBytes` for each header or footer, `maxBodyBytes` for each encoded batch and `maxDecodedBytes` for the decoded buffers in a batch.
+
+### Write a stream
+
 Use `intoArrowBatches()` for typed record batches and `toArrowStream()` for a single Apache Arrow IPC stream. Each call starts a fresh execution when the consumer asks for data. The example below sends two orders through Arrow with one row per batch.
 
 ```ts
 import { fromSource } from "daft-typescript";
-import { decimal, field, fixedSizeList, readIPCStream, schema } from "arrow-typescript";
+import {
+  decimal,
+  field,
+  fixedSizeList,
+  readIPCStream,
+  schema,
+} from "arrow-typescript";
 
 const orders = fromSource(async function* () {
   yield { id: 9007199254740993n, amount: 12345678901234567890n, vec: [1, 0] };
@@ -106,7 +152,9 @@ try {
   await store.writeStream("orders.arrows", orders.toArrowStream(options), {
     contentType: "application/vnd.apache.arrow.stream",
   });
-  for await (const batch of readIPCStream(await store.reader("orders.arrows"))) {
+  for await (const batch of readIPCStream(
+    await store.reader("orders.arrows"),
+  )) {
     console.log(batch.numRows);
   }
 } finally {
@@ -118,9 +166,37 @@ For local output, `await orders.writeArrow("orders.arrows", { ...options, format
 
 A byte chunk can carry part of a batch. Consumers control the pace of the stream. Breaking from a loop releases the upstream cursor. Pass the same `signal` to the DataFrame action and the upload to cancel them together.
 
+## Stream Parquet to SeaweedFS
+
+Use `toParquetStream` when a destination accepts an async iterable of bytes. The [SeaweedFS example](examples/seaweed-parquet.mjs) uploads one file and reads it back through both Daft and Polars. Run it in a project with local builds of `daft-typescript`, `seaweedfs-typescript` and `polars-typescript`.
+
+```ts
+import { fromRows } from "daft-typescript";
+import type { SeaweedFS } from "seaweedfs-typescript";
+
+async function upload(client: SeaweedFS, signal: AbortSignal) {
+  const frame = fromRows([{ id: 9007199254740993n, city: "Zürich" }]);
+  const chunks = frame.toParquetStream({
+    schema: [
+      { name: "id", type: "long", required: true },
+      { name: "city", type: "string" },
+    ],
+    batchSize: 256,
+    batchRows: 4096,
+    compression: "snappy",
+    signal,
+  });
+  return client.filer.write("/trips/part.parquet", chunks, { signal });
+}
+```
+
+The explicit schema also describes an empty result. Set `batchSize` for Daft execution and `batchRows` for the encoder. The encoder retains a batch and the file footer metadata. Pass the same signal to the plan and the upload so cancellation reaches both. Closing the byte stream releases the source cursor.
+
+Use `long` for signed 64-bit IDs held as `bigint`. Use a `list` field for vectors and tensors and a `binary` field for encoded bytes. Local `writeParquet` uses the same encoding with an explicit schema. Omit its schema to infer fields from the full table.
+
 ## Scan Parquet from object storage
 
-`readParquet` accepts file paths, globs, byte views, ArrayBuffers and objects with a numeric `size` and a `readRange(offset, length, signal?)` method. Mix them in an array to scan files in order. A range reader lets Daft request the footer and selected columns directly.
+`readParquet` accepts file paths, globs, byte views, ArrayBuffers and objects with a numeric `size` and a `readRange(offset, length, signal?)` method. Mix them in an array to scan files in order. A range reader lets Daft request the footer and selected columns directly. Each scan shares the header and footer between schema discovery and decoding. A new action reads fresh metadata.
 
 ```ts
 import { readParquet } from "daft-typescript";
@@ -143,16 +219,22 @@ For this S3 example, add `opendal-typescript` and `@aws-sdk/client-s3` to your p
 Pass an async generator function to `readParquet` to open files on demand. Each action starts a fresh listing. A limit closes the listing once the preview is full, so a later action can still read the complete dataset. Use this inside the preceding `try` block while the store is open, in place of the single-file scan.
 
 ```ts
-const orders = readParquet(async function* (options) {
-  const files = await store.lister("orders/", { ...options, glob: "*.parquet" });
-  try {
-    for await (const entry of files) {
-      yield await store.openRangeSource(entry.path(), options);
+const orders = readParquet(
+  async function* (options) {
+    const files = await store.lister("orders/", {
+      ...options,
+      glob: "*.parquet",
+    });
+    try {
+      for await (const entry of files) {
+        yield await store.openRangeSource(entry.path(), options);
+      }
+    } finally {
+      await files.close();
     }
-  } finally {
-    await files.close();
-  }
-}, { timestamps: "date" });
+  },
+  { timestamps: "date" },
+);
 console.log(await orders.columnNames());
 console.log(await orders.limit(3).collect());
 ```
@@ -307,8 +389,9 @@ LIMIT 2
 | `npm test`             | Build, strict consumer types, relational semantics, streaming, local HTTP, file formats, media, inference and Ray workers |
 | `npm run test:package` | Pack the library, install it offline in a temporary project, compile a consumer and run image search                      |
 | `npm run test:parity`  | Compare 40 queries per generated input with Python Daft, plus PNG tensors, Arrow IPC and Parquet                          |
+| `npm run test:plans`   | Compare counts, projections and pages with full results across seven sources, three batch sizes and empty inputs          |
 | `npm run test:local`   | Exercise the sibling FFmpeg and ImageMagick TypeScript builds on MP4, FLAC and TIFF                                       |
-| `npm run bench`        | Check grouped totals and the top ten rows under a 96 MiB V8 old-space limit                                               |
+| `npm run bench`        | Check grouped totals, a projected top ten and a semi join under a 96 MiB V8 old-space limit                               |
 
 The optional reference suite uses Python, Daft, PyArrow, Pillow and NumPy. An isolated environment keeps those tools separate from the Node runtime. The verified reference versions are Daft 0.7.26 and PyArrow 25.0.1.
 

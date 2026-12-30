@@ -21,8 +21,9 @@ export type QueryOpener<R extends object> = (
 ) => MaybePromise<QueryStream<R>>;
 
 function columnNames(columns: QueryColumns) {
-  if (!Array.isArray(columns))
+  if (!Array.isArray(columns)) {
     throw new TypeError("Expected an array of query columns");
+  }
   return unique(
     Array.from(columns, (c) => (typeof c === "string" ? c : c?.name)),
   );
@@ -34,20 +35,23 @@ function rowReader(names: string[]) {
   let positional: boolean | undefined;
   return (row: object, i: number): Row => {
     positional ??= Array.isArray(row);
-    if (!row || typeof row !== "object" || Array.isArray(row) !== positional)
+    if (!row || typeof row !== "object" || Array.isArray(row) !== positional) {
       throw new TypeError(
         "Expected consistently named or positional query rows",
       );
+    }
     const size = Array.isArray(row) ? row.length : Object.keys(row).length;
-    if (size !== names.length)
+    if (size !== names.length) {
       throw new RangeError(`Expected one value per column in query row ${i}`);
+    }
     const record: Row = { ...shape };
     for (let j = 0; j < names.length; j++) {
       const name = names[j];
       const key = positional ? j : name;
       const value = Object.hasOwn(row, key) ? (row as Row)[key] : undefined;
-      if (value === undefined)
+      if (value === undefined) {
         throw new RangeError(`Expected a value for ${name} in query row ${i}`);
+      }
       record[name] = value;
     }
     return record;
@@ -56,8 +60,9 @@ function rowReader(names: string[]) {
 
 export function queryResultPlan({ columns, rows }: QueryResult): Plan {
   const names = columnNames(columns);
-  if (!Array.isArray(rows))
+  if (!Array.isArray(rows)) {
     throw new TypeError("Expected an array of query rows");
+  }
   const data = Array.from(rows, rowReader(names));
   return scan("Query result", () => data, names);
 }
@@ -66,7 +71,7 @@ export function queryStreamPlan(open: QueryOpener<object>): Plan {
   return {
     label: "Query stream",
     parents: [],
-    async *run(ctx) {
+    async *run(ctx, maxRows) {
       let pending: AsyncIterator<object> | undefined;
       try {
         const { columns, rows } = await open({ signal: ctx.signal });
@@ -91,7 +96,7 @@ export function queryStreamPlan(open: QueryOpener<object>): Plan {
             yield read(item.value, i);
           }
         }
-        yield* batches(records(), ctx, names);
+        yield* batches(records(), ctx, names, maxRows);
       } finally {
         try {
           await pending?.return?.();

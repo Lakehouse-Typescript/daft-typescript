@@ -35,11 +35,12 @@ test("schema inference merges nullable fields, numeric types and shapes across b
       count_nulls: 1,
       count_distinct: 3,
     });
-    for (const row of [m, same, different, blank])
+    for (const row of [m, same, different, blank]) {
       assert.deepEqual(
         [row.min, row.max, row.count_distinct],
         [null, null, null],
       );
+    }
     assert.deepEqual(
       [m.count, same.count, different.count, blank.count],
       [3, 2, 2, 0],
@@ -66,7 +67,9 @@ test("inspection respects execution options, cancellation and one-shot input", a
   let runs = 0;
   const input = fromSource(function* () {
     runs++;
-    for (const x of [2n, null, 4n, 2n]) yield { x };
+    for (const x of [2n, null, 4n, 2n]) {
+      yield { x };
+    }
   });
   assert.deepEqual(await input.summarize().collect({ batchSize: 1 }), [
     {
@@ -97,11 +100,12 @@ test("ordered pages bound the heap and preserve tie order through multiple offse
   );
   assert.match(query.explain(), /Top 13/);
   for (const batchSize of [1, 5, 100]) {
-    for (const frame of [page, query])
+    for (const frame of [page, query]) {
       assert.deepEqual(
         await frame.collect({ batchSize }),
         expected.slice(7, 13),
       );
+    }
   }
   assert.deepEqual(
     await sorted.offset(Number.MAX_SAFE_INTEGER).limit(1).collect(),
