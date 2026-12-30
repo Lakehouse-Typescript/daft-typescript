@@ -50,6 +50,19 @@ Choose `{ largeIntegers: "string" }` for decimal text or `{ largeIntegers: "numb
 
 ## Stream Arrow batches
 
+Pass an IPC file or stream directly to `readArrow` as a path, `Uint8Array` or `ArrayBuffer`. A byte view can cover just one message envelope in a larger buffer. The scan decodes the supplied range on each action, so keep its bytes stable for the lifetime of the frame and any binary values it returns.
+
+```ts
+import { fromColumns, readArrow } from "daft-typescript";
+
+const docks = fromColumns({ station: ["Central", "Mühle"], zone: [1, 2] });
+const trips = readArrow("trips.arrow").select("trip_id", "station", "note");
+const report = trips.join(docks, "station").select("trip_id", "zone");
+console.log(await report.collect());
+```
+
+The explicit selection gives the join both sets of column names. It reads the requested output fields and the join keys, leaving `note` in the source. Shared keys on full and right joins also carry the values from unmatched right rows.
+
 Use `intoArrowBatches()` for typed record batches and `toArrowStream()` for a single Apache Arrow IPC stream. Each call starts a fresh execution when the consumer asks for data. The example below sends two orders through Arrow with one row per batch.
 
 ```ts

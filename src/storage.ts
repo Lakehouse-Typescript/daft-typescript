@@ -747,20 +747,39 @@ export async function writeArrow(
     options,
   );
 }
-export function readArrow(path: string) {
+/** Scan a path or a stable in-memory IPC file or stream. */
+export function readArrow(source: string | Uint8Array | ArrayBuffer) {
   return new DataFrame({
     label: "Arrow IPC scan",
     parents: [],
     async *run(ctx) {
-      const table = tableFromIPC(
-        await new FileRef(path).read({ signal: ctx.signal }),
-        { columns: scanColumns(ctx) },
-      );
-      yield* batches(
-        table,
-        ctx,
-        table.schema.fields.map((f) => f.name),
-      );
+      const bytes =
+        typeof source === "string"
+          ? await new FileRef(source).read({ signal: ctx.signal })
+          : source;
+      ctx.signal?.throwIfAborted();
+      // Arrow retains the physical row count even when no columns are selected.
+      const table = tableFromIPC(bytes, { columns: ctx.projection });
+      const names = unique(table.schema.fields.map((f) => f.name));
+      if (!table.numRows || ctx.schemaOnly) {
+        yield new Batch(names, [], ctx);
+        return;
+      }
+      // A record batch produces fresh rows with precisely the selected fields.
+      // Rechunk across Arrow boundaries without a promise and copy per row.
+      let rows: Row[] = [];
+      for (const record of table.batches) {
+        ctx.signal?.throwIfAborted();
+        for (const row of record) {
+          rows.push(row);
+          if (rows.length === ctx.batchSize) {
+            yield new Batch(names, rows, ctx);
+            ctx.signal?.throwIfAborted();
+            rows = [];
+          }
+        }
+      }
+      if (rows.length) yield new Batch(names, rows, ctx);
     },
   });
 }

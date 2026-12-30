@@ -19,6 +19,7 @@ import {
   batchUdf,
   sql,
   readParquet,
+  readArrow,
   rowNumber,
 } from "daft-typescript";
 
@@ -123,3 +124,10 @@ const batches: AsyncIterable<RecordBatch> = items.intoArrowBatches({
 });
 void items.writeArrow("items.arrows", { ...streamOptions, format: "stream" });
 export { chunks, batches };
+
+export function arrowLookups(
+  bytes: Uint8Array | ArrayBuffer,
+  stops: DataFrame,
+) {
+  return readArrow(bytes).select("trip", "station").join(stops, "station");
+}

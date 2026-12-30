@@ -65,17 +65,61 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
     lk.filter((e, i) => e.name === rk[i].name).map((e) => e.name),
   );
   function getKey(values: unknown[][], i: number) {
+    if (values.length === 1) {
+      const value = values[0][i];
+      return value == null && !options.nullEqualsNull ? null : key(value);
+    }
     const parts = values.map((v) => v[i]);
     return !options.nullEqualsNull && parts.some((v) => v == null)
       ? null
       : key(parts);
   }
+  type Output = { name: string; left?: string; right?: string };
+  // Resolve collisions against the complete schemas before pruning either side.
+  // In a right/full join an unmatched row supplies its own shared key.
+  function layout(ln: string[], rn: string[]) {
+    const columns: Output[] = ln.map((name) => ({
+      name,
+      left: name,
+      right:
+        keepRight && same.has(name) && rn.includes(name) ? name : undefined,
+    }));
+    if (!leftOnly)
+      for (const name of rn) {
+        const conflict = ln.includes(name);
+        if (conflict && same.has(name)) continue;
+        const renamed =
+          prefix != null || suffix != null
+            ? `${prefix ?? ""}${name}${suffix ?? ""}`
+            : "right." + name;
+        columns.push({ name: conflict ? renamed : name, right: name });
+      }
+    return { columns, names: unique(columns.map((c) => c.name)) };
+  }
+  const known =
+    left.names && (leftOnly || right.names)
+      ? layout(left.names, right.names ?? [])
+      : undefined;
   return {
     label: `Join ${how} [${lk.map((e) => e.name).join(", ")}]`,
     parents: [left, right],
+    names: known?.names,
     async *run(ctx) {
-      const input = { ...ctx, projection: undefined };
-      const r = await materialize(right, input),
+      const selected = known && ctx.projection;
+      if (selected) requireColumns(known!.names, selected);
+      const projected = selected
+        ? selected.map((name) => known!.columns.find((c) => c.name === name)!)
+        : undefined;
+      function needed(side: "left" | "right", keys: Expr[]) {
+        if (!projected && !(leftOnly && side === "right")) return;
+        const needs = new Set(refs(keys));
+        for (const col of projected ?? []) if (col[side]) needs.add(col[side]);
+        return [...needs];
+      }
+      const r = await materialize(right, {
+          ...ctx,
+          projection: needed("right", rk),
+        }),
         rv = await r.vectors(rk);
       const index = new Map<string, number[]>(),
         matched = new Set<number>();
@@ -85,45 +129,40 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
         if (!index.has(k)) index.set(k, []);
         index.get(k)!.push(i);
       }
-      let leftNames: string[] = [],
-        mapping: [string, string][] = [],
-        names: string[] = [];
+      // A lazy file listing can finish without yielding even an empty batch.
+      const initial = known ?? layout(left.names ?? [], r.names);
+      let columns = projected ?? initial.columns;
+      let names = selected ?? initial.names;
+      const template = (): Row =>
+        Object.fromEntries(names.map((n) => [n, null]));
+      let shape = template();
       let buffer: Row[] = [],
         sent = false;
       function combine(a: Row | undefined, b: Row | undefined) {
-        if (leftOnly) return a!;
-        const l =
-          a ??
-          Object.fromEntries(
-            leftNames.map((n) => [n, b && same.has(n) ? valueAt(b, n) : null]),
-          );
-        return {
-          ...l,
-          ...Object.fromEntries(
-            mapping.map(([src, dest]) => [dest, b ? valueAt(b, src) : null]),
-          ),
-        };
+        const out = { ...shape };
+        for (const c of columns) {
+          if (a && c.left) out[c.name] = valueAt(a, c.left);
+          else if (b && c.right) out[c.name] = valueAt(b, c.right);
+        }
+        return out;
       }
-      for await (const batch of left.run(input)) {
-        leftNames = batch.names;
-        mapping = leftOnly
-          ? []
-          : r.names
-              .filter((n) => !same.has(n) || !leftNames.includes(n))
-              .map((n) => {
-                const renamed =
-                  prefix != null || suffix != null
-                    ? `${prefix ?? ""}${n}${suffix ?? ""}`
-                    : "right." + n;
-                return [n, leftNames.includes(n) ? renamed : n];
-              });
-        names = unique([...leftNames, ...mapping.map(([, dest]) => dest)]);
+      for await (const batch of left.run({
+        ...ctx,
+        projection: needed("left", lk),
+      })) {
+        if (!known) {
+          ({ columns, names } = layout(batch.names, r.names));
+          shape = template();
+        }
         const lv = await batch.vectors(lk);
         for (let i = 0; i < batch.rows.length; i++) {
           const k = getKey(lv, i),
             hits = k == null ? undefined : index.get(k);
           if (leftOnly) {
-            if ((how === "semi") === Boolean(hits)) buffer.push(batch.rows[i]);
+            if ((how === "semi") === Boolean(hits))
+              buffer.push(
+                projected ? combine(batch.rows[i], undefined) : batch.rows[i],
+              );
           } else if (hits) {
             for (const j of hits) {
               if (keepRight) matched.add(j);
