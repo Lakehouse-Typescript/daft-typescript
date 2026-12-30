@@ -76,35 +76,25 @@ export function valueAt(row: Row, name: string): unknown {
 export function project(row: Row, names: readonly string[]): Row {
   return Object.fromEntries(names.map((name) => [name, valueAt(row, name)]));
 }
-export function rowsFromColumns(
+export function columnReader(
   names: readonly string[],
-  columns: readonly (ArrayLike<unknown> | undefined)[],
+  columns: readonly ArrayLike<unknown>[],
   start: number,
-  stop: number,
-  source?: readonly Row[],
-): Row[] {
+): (i: number) => Row {
+  if (names.length === 1) {
+    const name = names[0],
+      values = columns[0];
+    return (i) => ({ [name]: values[start + i] ?? null });
+  }
   // Define own properties once per batch, including names such as "__proto__".
   const shape = Object.fromEntries(names.map((name) => [name, null]));
-  const rows: Row[] = [];
-  for (let i = start; i < stop; i++) {
+  return (i) => {
     const row: Row = { ...shape };
     for (let j = 0; j < names.length; j++) {
-      const input = columns[j];
-      row[names[j]] = input
-        ? (input[i] ?? null)
-        : valueAt(source![i], names[j]);
+      row[names[j]] = columns[j][start + i] ?? null;
     }
-    rows.push(row);
-  }
-  return rows;
-}
-export function asColumns(
-  names: string[],
-  rows: Row[],
-): Record<string, unknown[]> {
-  return Object.fromEntries(
-    names.map((name) => [name, rows.map((row) => valueAt(row, name))]),
-  );
+    return row;
+  };
 }
 export function listValue(value: unknown): readonly unknown[] {
   if (Array.isArray(value)) {
@@ -181,6 +171,19 @@ export function key(value: unknown): string {
   }
   throw new TypeError("Expected a scalar, list or struct key");
 }
+// Map and Set already distinguish numeric types and handle NaN and signed
+// zero like key(). Keep strings encoded to distinguish them from nested keys.
+export function lookupKey(value: unknown) {
+  if (
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  return key(value);
+}
+export type LookupKey = ReturnType<typeof lookupKey>;
 export function equal(a: unknown, b: unknown): boolean {
   return (
     a === b ||

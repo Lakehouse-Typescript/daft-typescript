@@ -1,12 +1,62 @@
-import { requireColumns, type Context, type Row } from "../core.js";
+import {
+  requireColumns,
+  columnReader,
+  valueAt,
+  type Context,
+  type Row,
+} from "../core.js";
 import type { Expr } from "../expr.js";
+
+interface ColumnBlock {
+  columns: unknown[][];
+  start: number;
+  length: number;
+}
+
 export class Batch {
   private readonly cache = new Map<Expr, Promise<unknown[]>>();
   constructor(
     readonly names: string[],
-    readonly rows: Row[],
+    private data: Row[] | ColumnBlock,
     readonly ctx: Context,
   ) {}
+  get length() {
+    return this.data.length;
+  }
+  // A scan can borrow a slice of the input columns. Only row consumers need
+  // objects, and mutations to those objects must stay local to this batch.
+  get rows(): Row[] {
+    if (!Array.isArray(this.data)) {
+      const read = this.rowReader();
+      const rows = new Array<Row>(this.length);
+      for (let i = 0; i < rows.length; i++) {
+        rows[i] = read(i);
+      }
+      this.data = rows;
+    }
+    return this.data;
+  }
+  rowReader() {
+    const data = this.data;
+    return Array.isArray(data)
+      ? (i: number) => data[i]
+      : columnReader(this.names, data.columns, data.start);
+  }
+  column(name: string, values: unknown[] = []): unknown[] {
+    if (Array.isArray(this.data)) {
+      for (const row of this.data) {
+        values.push(valueAt(row, name));
+      }
+      return values;
+    }
+    const { columns, start, length } = this.data;
+    const input = columns[this.names.indexOf(name)];
+    // Give expressions their own dense vector, including nulls for sparse cells.
+    for (let i = 0; i < length; i++) {
+      values.push(input[start + i] ?? null);
+    }
+    return values;
+  }
   private cached(expr: Expr): Promise<unknown[]> | undefined {
     const own = this.cache.get(expr);
     if (own || !(this instanceof SelectedBatch)) {
@@ -37,17 +87,56 @@ export class Batch {
   async vector(expr: Expr): Promise<unknown[]> {
     const values = await this.eval(expr);
     return expr.scope === "literal" || expr.scope === "aggregate"
-      ? Array(this.rows.length).fill(values[0])
+      ? Array(this.length).fill(values[0])
       : values;
   }
   async vectors(exprs: Expr[]): Promise<unknown[][]> {
     return Promise.all(exprs.map((e) => this.vector(e)));
   }
-  subset(indices: number[]) {
+  slice(start: number, length: number, ctx: Context) {
+    const data = this.data;
     return new Batch(
       this.names,
-      indices.map((i) => this.rows[i]),
-      this.ctx,
+      Array.isArray(data)
+        ? data.slice(start, start + length)
+        : { columns: data.columns, start: data.start + start, length },
+      ctx,
+    );
+  }
+  filter(keep: (i: number) => boolean, ctx: Context) {
+    if (Array.isArray(this.data)) {
+      return new Batch(
+        this.names,
+        this.data.filter((_, i) => keep(i)),
+        ctx,
+      );
+    }
+    const indices: number[] = [];
+    for (let i = 0; i < this.length; i++) {
+      if (keep(i)) {
+        indices.push(i);
+      }
+    }
+    return indices.length === this.length
+      ? new Batch(this.names, this.data, ctx)
+      : this.subset(indices, ctx);
+  }
+  subset(indices: number[], ctx = this.ctx) {
+    const data = this.data;
+    if (Array.isArray(data)) {
+      return new Batch(
+        this.names,
+        indices.map((i) => data[i]),
+        ctx,
+      );
+    }
+    const columns = data.columns.map((values) =>
+      indices.map((i) => values[data.start + i]),
+    );
+    return new Batch(
+      this.names,
+      { columns, start: 0, length: indices.length },
+      ctx,
     );
   }
 }

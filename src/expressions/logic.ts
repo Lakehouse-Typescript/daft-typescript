@@ -26,8 +26,23 @@ export function combine<T>(
   const scope = scopeOf(inputs);
   return new Expr<T>(name, refs(inputs), scope, async (batch) => {
     const columns = await Promise.all(inputs.map((e) => batch.eval(e)));
-    const n =
-      scope === "literal" || scope === "aggregate" ? 1 : batch.rows.length;
+    const n = scope === "literal" || scope === "aggregate" ? 1 : batch.length;
+    // Unary transforms and binary arithmetic need no argument array per row.
+    if (columns.length === 1 || columns.length === 2) {
+      const [left, right] = columns;
+      const out = new Array<unknown>(n);
+      for (let i = 0; i < n; i++) {
+        const a = valueAtIndex(left, i);
+        if (right) {
+          const b = valueAtIndex(right, i);
+          out[i] =
+            skipNulls && (a == null || b == null) ? null : (fn(a, b) ?? null);
+        } else {
+          out[i] = skipNulls && a == null ? null : (fn(a) ?? null);
+        }
+      }
+      return out;
+    }
     return Array.from({ length: n }, (_, i) => {
       const args = columns.map((v) => valueAtIndex(v, i));
       return skipNulls && args.some((x) => x == null)
@@ -45,9 +60,7 @@ export function coalesce(...args: unknown[]) {
 
 function selectedValues(batch: Batch, expr: Expr, indices: number[]) {
   const selected =
-    indices.length === batch.rows.length
-      ? batch
-      : new SelectedBatch(batch, indices);
+    indices.length === batch.length ? batch : new SelectedBatch(batch, indices);
   return selected.vector(expr);
 }
 
@@ -112,7 +125,7 @@ export function conditional(
   // Evaluate branches only for the rows that selected them, including fallible UDFs.
   return new Expr(yes.name, refs(inputs), scope, async (b) => {
     const mask = await b.vector(condition),
-      out = Array<unknown>(b.rows.length).fill(null);
+      out = Array<unknown>(b.length).fill(null);
     for (const [match, expr] of [
       [true, yes],
       [false, no],

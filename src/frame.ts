@@ -1,5 +1,4 @@
 import {
-  asColumns,
   bool,
   context,
   requireColumns,
@@ -24,6 +23,7 @@ import {
   cachePlan,
   explain,
   materialize,
+  materializeColumns,
   resolveColumns,
   schemaNames,
   selectPlan,
@@ -198,11 +198,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
         `Filter [${predicate.refs.join(", ")}]`,
         async (b, ctx) => {
           const mask = await b.vector(predicate);
-          return new Batch(
-            b.names,
-            b.rows.filter((_, i) => bool(mask[i]) === true),
-            ctx,
-          );
+          return b.filter((i) => bool(mask[i]) === true, ctx);
         },
         {
           global: predicate.scope === "window",
@@ -406,8 +402,9 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     return this.collect(options);
   }
   async toColumns(options?: ExecutionOptions) {
-    const b = await materialize(this.plan, context(options));
-    return asColumns(b.names, b.rows) as { [K in keyof T]: T[K][] };
+    return (await materializeColumns(this.plan, context(options))) as {
+      [K in keyof T]: T[K][];
+    };
   }
   toPyDict(options?: ExecutionOptions) {
     return this.toColumns(options);
@@ -430,7 +427,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     let n = 0;
     for await (const batch of this.plan.run(ctx)) {
       ctx.signal?.throwIfAborted();
-      n += batch.rows.length;
+      n += batch.length;
     }
     ctx.signal?.throwIfAborted();
     return n;

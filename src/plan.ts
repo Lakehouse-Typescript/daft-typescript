@@ -1,13 +1,13 @@
 import {
   context,
-  key,
+  lookupKey,
   integer,
   namesOf,
   project,
   requireColumns,
-  rowsFromColumns,
   unique,
   type Context,
+  type LookupKey,
   type Row,
 } from "./core.js";
 import { Batch, createAccumulator, type Expr, refs } from "./expr.js";
@@ -94,6 +94,22 @@ export async function materialize(
   return new Batch(names, rows, ctx);
 }
 
+export async function materializeColumns(plan: Plan, ctx: Context) {
+  const columns = new Map<string, unknown[]>();
+  let names = plan.names ?? [];
+  for await (const batch of plan.run(ctx)) {
+    ctx.signal?.throwIfAborted();
+    names = batch.names;
+    for (const name of names) {
+      columns.set(name, batch.column(name, columns.get(name)));
+    }
+  }
+  ctx.signal?.throwIfAborted();
+  return Object.fromEntries(
+    names.map((name) => [name, columns.get(name) ?? []]),
+  );
+}
+
 export async function schemaNames(plan: Plan, ctx: Context): Promise<string[]> {
   if (plan.names) {
     return plan.names;
@@ -111,12 +127,12 @@ export async function schemaNames(plan: Plan, ctx: Context): Promise<string[]> {
 }
 
 export function* split(b: Batch, ctx: Context) {
-  if (b.rows.length <= ctx.batchSize) {
+  if (b.length <= ctx.batchSize) {
     yield b;
     return;
   }
-  for (let i = 0; i < b.rows.length; i += ctx.batchSize) {
-    yield new Batch(b.names, b.rows.slice(i, i + ctx.batchSize), ctx);
+  for (let i = 0; i < b.length; i += ctx.batchSize) {
+    yield b.slice(i, Math.min(ctx.batchSize, b.length - i), ctx);
   }
 }
 export function transform(
@@ -288,14 +304,14 @@ export function selectPlan(
           items.map((e) => (scalar ? b.eval(e) : b.vector(e))),
         );
         const computed = new Map(items.map((e, j) => [e.name, values[j]]));
-        const rows = rowsFromColumns(
-          names,
-          names.map((name) => computed.get(name)),
-          0,
-          scalar ? 1 : b.rows.length,
-          b.rows,
+        const columns = names.map(
+          (name) => computed.get(name) ?? b.column(name),
         );
-        return new Batch(names, rows, ctx);
+        return new Batch(
+          names,
+          { columns, start: 0, length: scalar ? 1 : b.length },
+          ctx,
+        );
       };
       if (global && !ctx.schemaOnly) {
         yield* split(await evaluate(await materialize(plan, input)), ctx);
@@ -348,12 +364,12 @@ export function slicePlan(plan: Plan, offset: number, limit?: number): Plan {
       };
       for await (const b of plan.run(input, skip + remaining)) {
         names = b.names;
-        const start = Math.min(skip, b.rows.length);
+        const start = Math.min(skip, b.length);
         skip -= start;
-        const rows = b.rows.slice(start, start + remaining);
-        if (rows.length) {
-          remaining -= rows.length;
-          yield new Batch(names, rows, ctx);
+        const length = Math.min(b.length - start, remaining);
+        if (length) {
+          remaining -= length;
+          yield b.slice(start, length, ctx);
           sent = true;
         }
         if (!remaining) {
@@ -417,7 +433,7 @@ export function aggregatePlan(
       function start(values: unknown[]) {
         return { values, states: reducers.map(createAccumulator) };
       }
-      const groups = new Map<string, ReturnType<typeof start>>();
+      const groups = new Map<LookupKey, ReturnType<typeof start>>();
       const global = keys.length ? undefined : start([]);
       if (global) {
         groups.set("", global);
@@ -428,7 +444,7 @@ export function aggregatePlan(
       })) {
         const keyVectors = await batch.vectors(keys);
         const data = await batch.vectors(inputs);
-        for (let i = 0; i < batch.rows.length; i++) {
+        for (let i = 0; i < batch.length; i++) {
           let group = global;
           if (!group) {
             // A single key needs a tuple only when its group is created.
@@ -436,12 +452,12 @@ export function aggregatePlan(
               keys.length > 1 ? keyVectors.map((v) => v[i]) : undefined;
             // Normalize only the lookup. The first row supplies the output keys.
             const groupKey = normalizeKey
-              ? key(
+              ? lookupKey(
                   values
                     ? values.map(normalizeKey)
                     : normalizeKey(keyVectors[0][i]),
                 )
-              : key(values ?? keyVectors[0][i]);
+              : lookupKey(values ?? keyVectors[0][i]);
             group = groups.get(groupKey);
             if (!group) {
               group = start(values ?? [keyVectors[0][i]]);

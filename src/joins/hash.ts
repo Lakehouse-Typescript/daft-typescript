@@ -1,4 +1,10 @@
-import { key, type Context, type Row } from "../core.js";
+import {
+  key,
+  lookupKey,
+  type Context,
+  type LookupKey,
+  type Row,
+} from "../core.js";
 import { Batch, exprs, refs, rowKeys, type Selection } from "../expr.js";
 import { schemaNames, type Plan } from "../plan.js";
 import { joinLayout } from "./layout.js";
@@ -45,7 +51,7 @@ function joinKeys(options: JoinOptions) {
 function joinKey(values: unknown[][], i: number, nullEqualsNull = false) {
   if (values.length === 1) {
     const value = values[0][i];
-    return value == null && !nullEqualsNull ? null : key(value);
+    return value == null && !nullEqualsNull ? null : lookupKey(value);
   }
   const parts = values.map((v) => v[i]);
   return !nullEqualsNull && parts.some((v) => v == null) ? null : key(parts);
@@ -60,7 +66,7 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
   const layout = (ln: string[], rn: string[]) =>
     joinLayout(ln, leftOnly ? [] : rn, same, options, keepRight);
   async function buildIndex(ctx: Context) {
-    const index = new Map<string, number[]>();
+    const index = new Map<LookupKey, number[]>();
     const rows: Row[] = [];
     let names = right.names ?? [];
     // Semi and anti joins only need membership. Share a single marker across keys.
@@ -68,7 +74,7 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
     for await (const batch of right.run(ctx)) {
       names = batch.names;
       const keys = await batch.vectors(rk);
-      for (let i = 0; i < batch.rows.length; i++) {
+      for (let i = 0; i < batch.length; i++) {
         const k = joinKey(keys, i, options.nullEqualsNull);
         if (k == null) {
           if (keepRight) {
@@ -113,21 +119,26 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
       const matched = new Set<number>();
       // An empty file listing can finish before it yields a schema.
       let current = output ?? layout(left.names ?? [], r.names).select();
-      function* matches(row: Row, k: string | null) {
-        const hits = k == null ? undefined : r.index.get(k);
-        if (leftOnly) {
-          if ((how === "semi") === Boolean(hits)) {
-            yield current.combine(row);
-          }
-        } else if (hits) {
-          for (const j of hits) {
-            if (keepRight) {
-              matched.add(j);
+      function* matches(batch: Batch, keys: unknown[][]) {
+        const read = batch.rowReader();
+        for (let i = 0; i < batch.length; i++) {
+          const k = joinKey(keys, i, options.nullEqualsNull);
+          const hits = k == null ? undefined : r.index.get(k);
+          if (leftOnly) {
+            if ((how === "semi") === Boolean(hits)) {
+              yield current.combine(read(i));
             }
-            yield current.combine(row, r.rows[j]);
+          } else if (hits) {
+            const row = read(i);
+            for (const j of hits) {
+              if (keepRight) {
+                matched.add(j);
+              }
+              yield current.combine(row, r.rows[j]);
+            }
+          } else if (how === "left" || how === "outer" || how === "full") {
+            yield current.combine(read(i));
           }
-        } else if (how === "left" || how === "outer" || how === "full") {
-          yield current.combine(row);
         }
       }
       let buffer: Row[] = [],
@@ -137,16 +148,12 @@ export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
         if (!output) {
           current = layout(batch.names, r.names).select(ctx.projection);
         }
-        const lv = await batch.vectors(lk);
-        for (let i = 0; i < batch.rows.length; i++) {
-          const k = joinKey(lv, i, options.nullEqualsNull);
-          for (const row of matches(batch.rows[i], k)) {
-            buffer.push(row);
-            if (buffer.length === ctx.batchSize) {
-              yield new Batch(current.names, buffer, ctx);
-              buffer = [];
-              sent = true;
-            }
+        for (const row of matches(batch, await batch.vectors(lk))) {
+          buffer.push(row);
+          if (buffer.length === ctx.batchSize) {
+            yield new Batch(current.names, buffer, ctx);
+            buffer = [];
+            sent = true;
           }
         }
       }

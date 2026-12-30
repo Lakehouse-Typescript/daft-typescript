@@ -7,7 +7,6 @@ import {
   key,
   listValue,
   numberValue,
-  valueAt,
   type MaybePromise,
   type Row,
   type OnError,
@@ -487,9 +486,7 @@ export function col<T = unknown>(name: string): Expr<T> {
   if (!name) {
     throw new Error("Expected a column name");
   }
-  return new Expr<T>(name, [name], "row", (b) =>
-    b.rows.map((r) => valueAt(r, name)),
-  );
+  return new Expr<T>(name, [name], "row", (b) => b.column(name));
 }
 export function lit<T>(value: T): Expr<T> {
   return new Expr<T>("literal", [], "literal", () => [value ?? null]);

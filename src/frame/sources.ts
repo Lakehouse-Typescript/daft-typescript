@@ -1,10 +1,9 @@
 import {
   integer,
   namesOf,
-  project,
   unique,
   requireColumns,
-  rowsFromColumns,
+  valueAt,
   type Columns,
   type Row,
 } from "../core.js";
@@ -33,10 +32,15 @@ export function fromRows(
 ): DataFrame {
   const rows = input as readonly Row[];
   const names = unique(columns ?? namesOf(rows));
-  const data = rows.map((r) => project(r, names));
-  return new DataFrame(
-    scan(`Rows (${data.length}) [${names.join(", ")}]`, () => data, names),
-  );
+  // Read cells in row order once, then share the same projected scan as fromColumns.
+  const data = names.map(() => new Array<unknown>(rows.length));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    for (let j = 0; j < names.length; j++) {
+      data[j][i] = valueAt(row, names[j]);
+    }
+  }
+  return fromSnapshot(names, data, rows.length);
 }
 export function fromColumns<C extends Columns>(
   columns: C,
@@ -46,19 +50,25 @@ export function fromColumns<C extends Columns>(
   if (names.some((k) => columns[k].length !== n)) {
     throw new Error("Columns must have equal lengths");
   }
-  // Snapshot the inputs once. Build rows only for the requested columns and batches.
-  const data = new Map(
-    names.map((name) => {
-      const values = columns[name];
-      return [
-        name,
-        Array.isArray(values)
-          ? values.slice()
-          : Array.from({ length: n }, (_, i) => values[i]),
-      ] as const;
-    }),
-  );
-  return new DataFrame<Cells<C>>({
+  const data = names.map((name) => {
+    const values = columns[name];
+    if (Array.isArray(values)) {
+      return values.slice();
+    }
+    const copy = new Array<unknown>(n);
+    for (let i = 0; i < n; i++) {
+      copy[i] = values[i];
+    }
+    return copy;
+  });
+  return fromSnapshot<Cells<C>>(names, data, n);
+}
+function fromSnapshot<T extends Row>(
+  names: string[],
+  data: unknown[][],
+  n: number,
+) {
+  return new DataFrame<T>({
     label: `Rows (${n}) [${names.join(", ")}]`,
     names,
     parents: [],
@@ -71,14 +81,16 @@ export function fromColumns<C extends Columns>(
         yield new Batch(selected, [], ctx);
         return;
       }
-      const inputs = selected.map((name) => data.get(name)!);
+      const columns = ctx.projection
+        ? selected.map((name) => data[names.indexOf(name)])
+        : data;
       const end = Math.min(n, maxRows);
       for (let start = 0; start < end; start += ctx.batchSize) {
         ctx.signal?.throwIfAborted();
         const stop = Math.min(start + ctx.batchSize, end);
         yield new Batch(
           selected,
-          rowsFromColumns(selected, inputs, start, stop),
+          { columns, start, length: stop - start },
           ctx,
         );
       }
@@ -124,13 +136,17 @@ export function range<K extends string = "id">(
       }
       while (more()) {
         ctx.signal?.throwIfAborted();
-        const rows: Row[] = [];
-        while (rows.length < ctx.batchSize && more()) {
-          rows.push({ [column]: next });
+        const values: number[] = [];
+        while (values.length < ctx.batchSize && more()) {
+          values.push(next);
           next += step;
           remaining--;
         }
-        yield new Batch(names, rows, ctx);
+        yield new Batch(
+          names,
+          { columns: [values], start: 0, length: values.length },
+          ctx,
+        );
       }
     },
   });

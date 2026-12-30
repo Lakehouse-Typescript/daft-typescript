@@ -1,10 +1,12 @@
 import {
   integer,
   key,
+  lookupKey,
   namesOf,
   requireColumns,
   unique,
   type MaybePromise,
+  type LookupKey,
   type Row,
 } from "../core.js";
 import { Batch, refs, type Expr } from "../expr.js";
@@ -19,7 +21,7 @@ export function distinctPlan(parent: Plan, keys: Expr[]): Plan {
     parents: [parent],
     names: parent.names,
     async *run(ctx) {
-      const seen = new Set<string>();
+      const seen = new Set<LookupKey>();
       const projection =
         keys.length && ctx.projection
           ? [...new Set([...ctx.projection, ...refs(keys)])]
@@ -35,15 +37,21 @@ export function distinctPlan(parent: Plan, keys: Expr[]): Plan {
           return;
         }
         const vectors = await b.vectors(keys);
-        const rows = b.rows.filter((row, i) => {
-          const k = key(keys.length ? vectors.map((v) => v[i]) : row);
+        const wholeRows = keys.length ? undefined : b.rows;
+        const distinct = b.filter((i) => {
+          // In a single-key lookup the enclosing tuple adds no information.
+          const value = wholeRows ? wholeRows[i] : vectors[0][i];
+          const k =
+            vectors.length > 1
+              ? key(vectors.map((v) => v[i]))
+              : lookupKey(value);
           if (seen.has(k)) {
             return false;
           }
           seen.add(k);
           return true;
-        });
-        yield* split(new Batch(b.names, rows, ctx), ctx);
+        }, ctx);
+        yield* split(distinct, ctx);
       }
     },
   };
