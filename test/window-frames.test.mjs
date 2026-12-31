@@ -387,6 +387,71 @@ test("rolling distinct counts expire the last equal key per partition", async ()
   assert.deepEqual(result.x, [1, 0, 1, 0, 2, 1, 1]);
 });
 
+test("moving sets keep first-key order and the latest equal value per frame", async () => {
+  const first = { a: 1, b: 2 },
+    last = { b: 2, a: 1 };
+  const groups = [
+    [first, "b", last, "c", "b", last, null, null, null, null],
+    [1, 1n, -0, 0, NaN, NaN, 1n, null, -0, 1],
+  ];
+  const t = groups[0].flatMap((_, i) => [i, i]).reverse();
+  const g = t.map((_, i) => i % 2);
+  const x = t.map((time, i) => groups[g[i]][time]);
+  const data = fromColumns({ x, g, t });
+  const sets = col("x").setAgg();
+  for (const rows of [
+    [-3, 0],
+    [-4, -1],
+    [1, 3],
+    [2, null],
+    [0, 0],
+  ]) {
+    const spec = { rows, partitionBy: "g", orderBy: "t" };
+    const result = await data
+      .select(sets.over(spec))
+      .toColumns({ batchSize: 3 });
+    for (const [i, time] of t.entries()) {
+      const start = Math.max(0, time + rows[0]);
+      const end = rows[1] == null ? undefined : Math.max(0, time + rows[1] + 1);
+      const frame = fromColumns({ x: groups[g[i]].slice(start, end) });
+      const [expected] = await frame.agg(sets).collect();
+      assert.deepEqual(result.x[i], expected.x);
+      expected.x.forEach((value, j) => assert.equal(result.x[i][j], value));
+    }
+  }
+});
+
+test("moving sets only read keys inside the frame and return independent arrays", async () => {
+  const data = fromColumns({ x: [new Map(), 1, 1, null] });
+  const sets = col("x").setAgg();
+  const { x } = await data.select(sets.over({ rows: [1, 2] })).toColumns();
+  assert.deepEqual(x, [[1], [1], [], []]);
+  assert.notEqual(x[0], x[1]);
+  assert.notEqual(x[2], x[3]);
+  await assert.rejects(
+    data.select(sets.over({ rows: [-1, 0] })).collect(),
+    /scalar, list or struct key/,
+  );
+});
+
+test("wide moving sets read duplicate keys once as they arrive", async () => {
+  let reads = 0;
+  class Stamp extends Date {
+    getTime() {
+      reads++;
+      return super.getTime();
+    }
+  }
+  const x = Array.from({ length: 512 }, (_, i) => new Stamp(i % 5));
+  const sets = col("x")
+    .setAgg()
+    .over({ rows: [-127, 0] });
+  const result = await fromColumns({ x }).select(sets).toColumns();
+  assert.equal(reads, x.length);
+  // The final frame starts at row 384, whose timestamp is 4.
+  assert.deepEqual(result.x.at(-1).map(Number), [4, 0, 1, 2, 3]);
+});
+
 test("rolling minima avoid comparing unrelated nested fields", async () => {
   const data = fromColumns({ x: [[0], [1, "x"], [1, 2]] });
   const result = await data

@@ -54,6 +54,50 @@ function rollingCount(values: unknown[], distinct: boolean): FrameReader {
   return rollingValues(values, update, () => frequencies?.size ?? count);
 }
 
+function rollingSet(values: unknown[], width: number): FrameReader {
+  // Match the aggregate's Map: the first occurrence determines order, but
+  // the last one supplies the value (e.g. -0 and +0 share a key).
+  type Entry = { key: LookupKey; first: number; last: number };
+  const active = new Map<LookupKey, Entry>();
+  const ordered: Entry[] = [];
+  // Link equal rows by index. Expire rows before reusing their slots.
+  const next = new Uint32Array(width);
+  let cursor = 0;
+  return (start, end) => {
+    while (ordered.length && ordered[0].first < start) {
+      const entry = ordered.shift()!;
+      if (entry.first === entry.last) {
+        active.delete(entry.key);
+      } else {
+        entry.first = next[entry.first % width];
+        // Only the oldest key can move. Reinsertion costs at most one
+        // pass over the distinct values we already need to emit.
+        let i = 0;
+        while (i < ordered.length && ordered[i].first < entry.first) {
+          i++;
+        }
+        ordered.splice(i, 0, entry);
+      }
+    }
+    for (cursor = Math.max(cursor, start); cursor < end; cursor++) {
+      if (values[cursor] == null) {
+        continue;
+      }
+      const key = lookupKey(values[cursor]);
+      const entry = active.get(key);
+      if (entry) {
+        next[entry.last % width] = cursor;
+        entry.last = cursor;
+      } else {
+        const added = { key, first: cursor, last: cursor };
+        active.set(key, added);
+        ordered.push(added);
+      }
+    }
+    return ordered.map((entry) => values[entry.last]);
+  };
+}
+
 function rollingAnyValue(values: unknown[]): FrameReader {
   // The first non-null value remains the answer until it leaves the frame.
   let cursor = 0;
@@ -178,6 +222,8 @@ export function rollingFrame(
     return;
   }
   const { op } = reducer;
+  const width =
+    upper === null ? values.length : Math.min(values.length, upper - lower + 1);
   switch (op) {
     case "first":
       return (start, end) => (start < end ? (values[start] ?? null) : null);
@@ -193,6 +239,8 @@ export function rollingFrame(
     case "count":
     case "countDistinct":
       return rollingCount(values, op === "countDistinct");
+    case "set":
+      return rollingSet(values, width);
     case "sum":
     case "mean":
       return rollingSum(values, op === "mean");
@@ -211,10 +259,6 @@ export function rollingFrame(
       ) {
         return;
       }
-      const width =
-        upper === null
-          ? values.length
-          : Math.min(values.length, upper - lower + 1);
       return rollingExtreme(values, width, op === "max" ? 1 : -1);
     }
   }

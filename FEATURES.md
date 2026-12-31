@@ -62,6 +62,8 @@ After ordering a partition, moving `sum`, `mean`, `count`, `countRows` and `coun
 
 Moving `first()` and `last()` read the frame edges directly, including nulls. `anyValue()` tracks the first non-null value. `aggregate("boolAnd", "flag")` and `aggregate("boolOr", "flag")` count true and false values as rows enter and leave. All five return null for empty frames and frames containing only nulls.
 
+Moving `setAgg()` computes a key once per non-null input row and returns a fresh array per frame. The first occurrence of each key in the frame determines its position. The last occurrence supplies its value. For example, sliding from `[1, 2, 1]` to `[2, 1, 3]` changes the result from `[1, 2]` to `[2, 1, 3]`.
+
 For the 95th percentile of the latest 100 readings per meter, use `col("value").percentile(0.95).over({ ...w, rows: [-99, 0] })`. Moving medians and percentiles reuse sorted blocks as the frame advances. They ignore nulls, return null for an empty frame and use the same interpolation as a standalone aggregate.
 
 `distinct` and `dropDuplicates` keep the first input row for each key. For example, `readings.distinct("meter", lag("value").over(w))` keeps the first reading for each meter and previous value. Window and aggregate keys use the full input across batch boundaries. Ordinary column keys stream one batch at a time.
