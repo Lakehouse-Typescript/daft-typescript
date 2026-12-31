@@ -1,15 +1,34 @@
-import { compare, lookupKey, type LookupKey } from "../core.js";
+import { RunningSum } from "../aggregate.js";
+import { compare, lookupKey, numberValue, type LookupKey } from "../core.js";
 import type { Reducer } from "../expr.js";
 
 type FrameReader = (start: number, end: number) => unknown;
 
 // Both ends of a ROWS frame move forward. Remove expired rows before
 // admitting new ones, skipping the initial gap for following-only frames.
+function rollingValues(
+  values: unknown[],
+  update: (value: unknown, delta: number) => void,
+  finish: () => unknown,
+): FrameReader {
+  let left = 0,
+    right = 0;
+  return (start, end) => {
+    while (left < start && left < right) {
+      update(values[left++], -1);
+    }
+    left = start;
+    right = Math.max(right, start);
+    while (right < end) {
+      update(values[right++], 1);
+    }
+    return finish();
+  };
+}
+
 function rollingCount(values: unknown[], distinct: boolean): FrameReader {
   const frequencies = distinct ? new Map<LookupKey, number>() : undefined;
-  let left = 0,
-    right = 0,
-    count = 0;
+  let count = 0;
   function update(value: unknown, delta: number) {
     if (value == null) {
       return;
@@ -26,17 +45,58 @@ function rollingCount(values: unknown[], distinct: boolean): FrameReader {
       frequencies.set(k, n);
     }
   }
-  return (start, end) => {
-    while (left < start && left < right) {
-      update(values[left++], -1);
+  return rollingValues(values, update, () => frequencies?.size ?? count);
+}
+
+function rollingSum(values: unknown[], mean: boolean): FrameReader {
+  const sum = new RunningSum();
+  let count = 0,
+    wide: bigint | undefined,
+    positive = 0,
+    negative = 0,
+    nan = 0;
+
+  function update(value: unknown, delta: number) {
+    if (value == null) {
+      return;
     }
-    left = start;
-    right = Math.max(right, start);
-    while (right < end) {
-      update(values[right++], 1);
+    if (typeof value === "bigint" && !mean && (!count || wide !== undefined)) {
+      wide = (wide ?? 0n) + (delta === 1 ? value : -value);
+      count += delta;
+      if (!count) {
+        wide = undefined;
+      }
+      return;
     }
-    return frequencies?.size ?? count;
-  };
+    if (wide !== undefined) {
+      throw new TypeError("Cannot sum bigint and number values together");
+    }
+    const n = numberValue(value);
+    count += delta;
+    // Subtract from the unrounded expansion. Non-finite values have no
+    // additive inverse, so track their lifetimes outside the finite total.
+    if (Number.isFinite(n)) {
+      sum.add(delta * n);
+    } else if (n === Infinity) {
+      positive += delta;
+    } else if (n === -Infinity) {
+      negative += delta;
+    } else {
+      nan += delta;
+    }
+  }
+  return rollingValues(values, update, () => {
+    if (!count) {
+      return null;
+    }
+    if (nan || (positive && negative)) {
+      return NaN;
+    }
+    if (positive || negative) {
+      return positive ? Infinity : -Infinity;
+    }
+    return wide ?? sum.result(mean ? count : 1);
+  });
 }
 
 function rollingExtreme(
@@ -87,6 +147,9 @@ export function rollingFrame(
     case "count":
     case "countDistinct":
       return rollingCount(values, op === "countDistinct");
+    case "sum":
+    case "mean":
+      return rollingSum(values, op === "mean");
     case "min":
     case "max": {
       // Comparing two losing nested values may reach fields that the

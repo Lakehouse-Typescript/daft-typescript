@@ -100,6 +100,85 @@ test("each clipped window agrees with reducing its own slice", async () => {
   }
 });
 
+test("moving totals recover finite terms as extreme values leave the frame", async () => {
+  const high = Number.MAX_VALUE;
+  const values = [
+    high,
+    high,
+    Number.MIN_VALUE,
+    -high,
+    -high,
+    null,
+    null,
+    null,
+    1e16,
+    1,
+    -1e16,
+    0.1,
+    0.2,
+    0.3,
+    Infinity,
+    Infinity,
+    -Infinity,
+    4,
+    NaN,
+    NaN,
+    2,
+    null,
+    3,
+  ];
+  const data = fromColumns({ x: values });
+  const x = col("x");
+  const stats = [x.sum().alias("total"), x.mean().alias("avg")];
+  for (const rows of [
+    [-2, 0],
+    [-4, 1],
+    [1, null],
+  ]) {
+    const expected = [];
+    for (let i = 0; i < values.length; i++) {
+      const start = Math.max(0, i + rows[0]);
+      const end = rows[1] == null ? values.length : i + rows[1] + 1;
+      const frame = fromColumns({ x: values.slice(start, end) });
+      expected.push(...(await frame.agg(stats).collect()));
+    }
+    assert.deepEqual(
+      await data
+        .select(stats.map((e) => e.over({ rows })))
+        .collect({ batchSize: 2 }),
+      expected,
+    );
+  }
+});
+
+test("moving sums enforce numeric types only within the active frame", async () => {
+  const x = col("x");
+  const w = { rows: [-1, 0] };
+  const wide = 9007199254740993n;
+  const data = fromColumns({ x: [wide, 2n, -2n, null, 3, null, 4n] });
+  assert.deepEqual(await data.select(x.sum().over(w)).toColumns(), {
+    x: [wide, wide + 2n, 0n, -2n, 3, 3, 4n],
+  });
+  await assert.rejects(data.select(x.mean().over(w)).collect(), /number/);
+  for (const values of [
+    [1n, 2],
+    [1, 2n],
+  ]) {
+    await assert.rejects(
+      fromColumns({ x: values }).select(x.sum().over(w)).collect(),
+      /number/,
+    );
+  }
+  const future = fromColumns({ x: ["unused", 3, 7] });
+  for (const expr of [x.sum(), x.mean()]) {
+    assert.deepEqual(
+      await future.select(expr.over({ rows: [1, 1] })).toColumns(),
+      { x: [3, 7, null] },
+    );
+    await assert.rejects(future.select(expr.over(w)).collect(), /number/);
+  }
+});
+
 test("running frames retain independent list results and validate row bounds", async () => {
   const x = col("id");
   for (const rows of [[], [1], [0, 1, 2], [undefined, 1], [0.5, 1], [2, 1]]) {

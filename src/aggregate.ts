@@ -66,7 +66,7 @@ function roundedTotal(units: number, parts: number[], divisor: number) {
   return negative ? -result : result;
 }
 
-class RunningSum {
+export class RunningSum {
   private units = 0;
   private parts: number[] = [];
   private special = 0;

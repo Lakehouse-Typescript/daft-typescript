@@ -58,7 +58,7 @@ console.log(await history.collect());
 
 Window bounds are inclusive offsets from the current row. A null bound extends to the corresponding partition edge. The default frame covers the whole partition. `rank`, `denseRank` and `lead` also accept `.over(w)`. Output rows keep their original order. Overlapping frames reuse input values, including results from a shared callback. If you pass a window expression to `lag` or `lead`, the inner expression keeps its own partitioning and order. For a three-row moving sum, use `col("value").sum().over({ ...w, rows: [-1, 1] })`.
 
-After ordering a partition, moving `count`, `countRows` and `countDistinct` add and remove rows as the frame advances. Moving `min` and `max` keep a queue of candidates for scalar values, dates and binary data. Each row enters and leaves the frame at most once, even for wide frames. Extrema over nested values still use the standard per-frame comparison order.
+After ordering a partition, moving `sum`, `mean`, `count`, `countRows` and `countDistinct` add and remove rows as the frame advances. Sums and means retain rounding remainders and track infinities and `NaN` only while they are in the frame. Moving `min` and `max` keep a queue of candidates for scalar values, dates and binary data. Each row enters and leaves the frame at most once, even for wide frames. Extrema over nested values still use the standard per-frame comparison order.
 
 For the 95th percentile of the latest 100 readings per meter, use `col("value").percentile(0.95).over({ ...w, rows: [-99, 0] })`. Moving medians and percentiles reuse sorted blocks as the frame advances. They ignore nulls, return null for an empty frame and use the same interpolation as a standalone aggregate.
 
