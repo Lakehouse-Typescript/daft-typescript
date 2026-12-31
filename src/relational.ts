@@ -9,6 +9,7 @@ import {
   type Context,
 } from "./core.js";
 import { Batch, refs, rowKeys, type Expr } from "./expr.js";
+import { SelectedBatch } from "./expressions/batch.js";
 import {
   aggregatePlan,
   batches,
@@ -69,7 +70,8 @@ export function groupPlan(plan: Plan, keys: Expr[], aggs: Expr[]): Plan {
       const groups = await partition(b, keys);
       async function* rows() {
         for (const { fields, indices } of groups) {
-          const group = b.subset(indices);
+          // Reuse key inputs at their original row positions, even for batch UDFs.
+          const group = new SelectedBatch(b, indices);
           const results = await Promise.all(selected.map((a) => group.eval(a)));
           yield {
             ...fields,

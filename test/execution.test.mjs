@@ -337,3 +337,46 @@ test("counts and selected reductions skip unused expressions but keep all groupi
   );
   assert.equal(await data.limit(0).agg(col("unused").sum()).countRows(), 1);
 });
+
+test("grouped aggregates reuse the values that formed each group", async () => {
+  const data = fromColumns({ n: [5, 6, null, 7, 8] });
+  for (const batchSize of [1, 2, 16]) {
+    let calls = 0;
+    const id = col("n").map(() => ++calls, { concurrency: 1 });
+    const report = data
+      .groupBy(id.mod(2).alias("parity"))
+      .agg(
+        id.sum().alias("total"),
+        id.aggregate((ids) => ids).alias("members"),
+      );
+    const totals = await report
+      .select("parity", "total")
+      .collect({ batchSize });
+    assert.equal(calls, 4);
+    calls = 0;
+    const rows = await report.collect({ batchSize });
+    assert.deepEqual(rows, [
+      { parity: 1, total: 4, members: [1, 3] },
+      { parity: 0, total: 6, members: [2, 4] },
+      { parity: null, total: null, members: [null] },
+    ]);
+    assert.equal(calls, 4);
+    assert.deepEqual(
+      rows.map(({ parity, total }) => ({ parity, total })),
+      totals,
+    );
+  }
+});
+
+test("composed reductions keep batch positions from the grouping key", async () => {
+  const position = col("id").mapBatches((values) => values.map((_, i) => i));
+  const result = await range(5)
+    .groupBy(position.alias("slot"))
+    .agg(position.sum().add(1).alias("score"))
+    .collect({ batchSize: 3 });
+  assert.deepEqual(result, [
+    { slot: 0, score: 1 },
+    { slot: 1, score: 3 },
+    { slot: 2, score: 3 },
+  ]);
+});
