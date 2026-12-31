@@ -11,7 +11,7 @@ import {
   type Row,
   type OnError,
 } from "./core.js";
-import { Accumulator, percentile, type Reduction } from "./aggregate.js";
+import { Accumulator, type Reduction } from "./aggregate.js";
 import { mediaNamespaces } from "./modalities.js";
 import type { Batch } from "./expressions/batch.js";
 import {
@@ -81,11 +81,12 @@ export interface Reducer {
   input: Expr;
   op: Reduction;
   ddof: number;
+  fraction?: number;
   create?: () => Pick<Accumulator, "add" | "finish">;
 }
 
-export function createAccumulator(reducer: Reducer) {
-  return reducer.create?.() ?? new Accumulator(reducer.op, reducer.ddof);
+export function createAccumulator(r: Reducer) {
+  return r.create?.() ?? new Accumulator(r.op, r.ddof, r.fraction);
 }
 
 export function reduction(reducer: Reducer) {
@@ -110,7 +111,6 @@ export function reduction(reducer: Reducer) {
 }
 
 export class Expr<T = unknown> {
-  private windowPercentile?: { input: Expr; fraction: number };
   constructor(
     readonly name: string,
     readonly refs: string[],
@@ -121,7 +121,7 @@ export class Expr<T = unknown> {
     readonly sourceColumn?: string,
   ) {}
   alias(name: string): Expr<T> {
-    const alias = new Expr<T>(
+    return new Expr<T>(
       name,
       this.refs,
       this.scope,
@@ -129,8 +129,6 @@ export class Expr<T = unknown> {
       this.reducer,
       this.sourceColumn,
     );
-    alias.windowPercentile = this.windowPercentile;
-    return alias;
   }
   /** A synchronous, null-propagating scalar transformation. */
   apply<R>(fn: (value: T) => R): Expr<R> {
@@ -415,9 +413,12 @@ export class Expr<T = unknown> {
     return this.reduce("median");
   }
   percentile(fraction: number) {
-    const expr = this.aggregate((v) => percentile(v, fraction));
-    expr.windowPercentile = { input: this, fraction };
-    return expr;
+    return reduction({
+      input: this,
+      op: "median",
+      ddof: 1,
+      fraction: fraction ?? NaN,
+    }) as Expr<number | null>;
   }
   stddev(ddof = 1) {
     return this.reduce("stddev", ddof);
@@ -441,7 +442,7 @@ export class Expr<T = unknown> {
     return this.reduce("anyValue");
   }
   over(spec: WindowSpec = {}): Expr<T> {
-    return over(this, spec, this.windowPercentile);
+    return over(this, spec);
   }
   lag(offset = 1, defaultValue: unknown = null) {
     return lag(this, offset, defaultValue);

@@ -1,4 +1,4 @@
-import { checkFraction, percentileAt } from "../aggregate.js";
+import { checkFraction, percentileAt } from "../percentile.js";
 import { compare, numberValue } from "../core.js";
 
 // Sort row indices once per block. Stable ranks distinguish ties (including

@@ -1,4 +1,6 @@
 import { bool, compare, key, numberValue } from "./core.js";
+import { Percentile } from "./percentile.js";
+
 export type Reduction =
   | "count"
   | "countAll"
@@ -271,12 +273,17 @@ export class Accumulator {
   private sum?: RunningSum;
   private moments?: Moments;
   private list?: unknown[];
+  private percentile?: Percentile;
   private distinct?: Map<string, unknown>;
   constructor(
     readonly op: Reduction,
     readonly ddof = 1,
+    fraction = 0.5,
   ) {
-    if (op === "list" || op === "median") {
+    if (op === "median") {
+      this.percentile = new Percentile(fraction);
+    }
+    if (op === "list") {
       this.list = [];
     }
     if (op === "set" || op === "countDistinct") {
@@ -312,7 +319,7 @@ export class Accumulator {
         this.distinct!.set(key(x), x);
         return;
       case "median":
-        this.list!.push(numberValue(x));
+        this.percentile!.add(numberValue(x));
         return;
       case "min":
       case "max":
@@ -393,7 +400,7 @@ export class Accumulator {
       case "list":
         return this.list;
       case "median":
-        return percentile(this.list!, 0.5);
+        return this.percentile!.finish();
       case "sum":
         return this.sum?.result() ?? this.value;
       case "mean":
@@ -420,44 +427,4 @@ export function reduce(values: readonly unknown[], op: Reduction, ddof = 1) {
     state.add(x);
   }
   return state.finish();
-}
-export function checkFraction(fraction: number) {
-  if (!(fraction >= 0 && fraction <= 1)) {
-    throw new RangeError("Percentile must be in [0, 1]");
-  }
-}
-export function percentile(values: readonly unknown[], fraction: number) {
-  checkFraction(fraction);
-  const sorted = values
-    .filter((x) => x != null)
-    .map(numberValue)
-    .sort(compare);
-  return percentileAt(sorted.length, fraction, (i) => sorted[i]);
-}
-export function percentileAt(
-  count: number,
-  fraction: number,
-  at: (rank: number) => number,
-) {
-  if (!count) {
-    return null;
-  }
-  const pos = fraction * (count - 1),
-    low = Math.floor(pos);
-  const a = at(low),
-    weight = pos - low;
-  if (weight === 0) {
-    return a;
-  }
-  const b = at(low + 1);
-  if (a === b) {
-    return a;
-  }
-  if (weight === 0.5) {
-    const sum = a + b;
-    return Number.isFinite(sum) ? sum / 2 : a / 2 + b / 2;
-  }
-  return (a < 0 && b > 0) || !Number.isFinite(a) || !Number.isFinite(b)
-    ? a * (1 - weight) + b * weight
-    : a + (b - a) * weight;
 }

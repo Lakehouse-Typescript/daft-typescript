@@ -18,11 +18,7 @@ export interface WindowSpec extends SortOptions {
   rows?: readonly [number | null, number | null];
 }
 
-export function over<T>(
-  expr: Expr<T>,
-  spec: WindowSpec,
-  percentile?: { input: Expr; fraction: number },
-): Expr<T> {
+export function over<T>(expr: Expr<T>, spec: WindowSpec): Expr<T> {
   if (expr.scope !== "aggregate") {
     throw new Error("over() requires an aggregate");
   }
@@ -39,10 +35,7 @@ export function over<T>(
     throw new RangeError("Invalid window bounds");
   }
   const reducer = expr.reducer;
-  const quantile =
-    reducer?.op === "median" && !reducer.create
-      ? { input: reducer.input, fraction: 0.5 }
-      : percentile;
+
   return windowExpr(expr.name, expr.refs, spec, async (b) => {
     if (!bounds || (bounds[0] === null && bounds[1] === null)) {
       return b.vector(expr);
@@ -51,12 +44,12 @@ export function over<T>(
     const n = b.length;
     const endAt = (i: number) =>
       upper === null ? n : Math.min(n, Math.max(0, i + upper + 1));
-    const input = quantile?.input ?? reducer?.input;
+    const input = reducer?.input;
     const values = input && (await b.vector(input));
     const select =
       values &&
-      (quantile
-        ? rollingPercentile(values, quantile.fraction, endAt(n - 1))
+      (reducer?.op === "median" && !reducer.create
+        ? rollingPercentile(values, reducer.fraction ?? 0.5, endAt(n - 1))
         : rollingFrame(reducer, values, lower, upper));
     // Growing frames append each input once. Lists need independent snapshots.
     const running =

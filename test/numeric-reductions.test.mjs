@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { col, fromColumns, sql } from "daft-typescript";
+import { col, fromColumns, fromSource, sql } from "daft-typescript";
 
 const x = col("x");
 const stats = (values, batchSize = 1) =>
@@ -153,6 +153,95 @@ test("empty inputs, non-finite numbers and wide integers keep their distinct sem
     await assert.rejects(
       fromColumns({ x: values }).agg(x.sum()).collect(),
       /number/,
+    );
+  }
+});
+
+test("exact percentiles consume projected inputs as each batch arrives", async () => {
+  for (const grouped of [false, true]) {
+    const seen = [];
+    const source = fromSource(function* () {
+      yield { k: "a", x: 9 };
+      yield { k: "b", x: null };
+      assert.deepEqual(seen, [9]);
+      yield { k: "a", x: 1 };
+      yield { k: "a", x: 5 };
+    });
+    const v = x.apply((value) => {
+      seen.push(value);
+      return value;
+    });
+    const query = (grouped ? source.groupBy("k") : source).agg(
+      v.percentile(0.25).alias("p25"),
+      v.median().alias("median"),
+      v.percentile(0.75).alias("p75"),
+    );
+    const row = { p25: 3, median: 5, p75: 7 };
+    const empty = { p25: null, median: null, p75: null };
+    assert.deepEqual(
+      await query.collect({ batchSize: 2 }),
+      grouped
+        ? [
+            { k: "a", ...row },
+            { k: "b", ...empty },
+          ]
+        : [row],
+    );
+    assert.deepEqual(seen, [9, 1, 5]);
+  }
+});
+
+test("median and percentile ranks match a stable sort without reordering input", async () => {
+  const values = Array.from({ length: 1025 }, (_, i) => (i * 197) % 1025);
+  const fractions = [0, 0.125, 0.375, 0.5, 0.875, 0.95, 1];
+  for (const numbers of [
+    values,
+    values.slice(1),
+    values.map((n) => (n % 9) - 4),
+    values.map((n) => (n % 5 ? 0 : -0)),
+    values.map((n) => (n % 4 ? n : NaN)),
+    values.map((n) => (n % 3 ? Infinity : -Infinity)),
+    values.toSorted((a, b) => b - a),
+  ]) {
+    const sorted = numbers.toSorted((a, b) => {
+      if (Number.isNaN(a) || Number.isNaN(b)) {
+        return Number(Number.isNaN(a)) - Number(Number.isNaN(b));
+      }
+      return a - b;
+    });
+    const data = fromColumns({ x: numbers });
+    const [row] = await data
+      .agg(
+        x.listAgg().alias("input"),
+        x.median().alias("median"),
+        ...fractions.map((f, i) => x.percentile(f).alias("p" + i)),
+      )
+      .collect({ batchSize: 31 });
+    assert.deepEqual(row.input, numbers);
+    assert.equal(row.median, row.p3);
+    for (const [i, fraction] of fractions.entries()) {
+      const pos = fraction * (numbers.length - 1);
+      const a = sorted[Math.floor(pos)],
+        b = sorted[Math.ceil(pos)];
+      const expected = a === b ? a : a + (b - a) * (pos % 1);
+      assert.equal(row["p" + i], expected);
+    }
+  }
+});
+
+test("percentiles validate empty inputs and values at the endpoints", async () => {
+  const empty = fromColumns({ x: [] });
+  assert.deepEqual(await empty.agg(x.percentile(0.1)).collect(), [{ x: null }]);
+  for (const fraction of [-1, NaN, 1.01, undefined]) {
+    const invalid = empty.agg(x.percentile(fraction));
+    await assert.rejects(invalid.collect(), /Percentile/);
+  }
+  for (const fraction of [0, 0.5, 1]) {
+    await assert.rejects(
+      fromColumns({ x: [1, "bad", 3] })
+        .agg(x.percentile(fraction))
+        .collect(),
+      /Expected a number/,
     );
   }
 });
