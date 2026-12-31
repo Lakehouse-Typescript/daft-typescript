@@ -33,14 +33,8 @@ import {
 
 export { Batch } from "./expressions/batch.js";
 export { arithmetic, type CastType } from "./expressions/values.js";
-export {
-  rowNumber,
-  rank,
-  denseRank,
-  lag,
-  lead,
-  type WindowSpec,
-} from "./expressions/window.js";
+export { lag, lead, type WindowSpec };
+export { rowNumber, rank, denseRank } from "./expressions/window.js";
 export {
   coalesce,
   makeList,
@@ -116,6 +110,7 @@ export function reduction(reducer: Reducer) {
 }
 
 export class Expr<T = unknown> {
+  private windowPercentile?: { input: Expr; fraction: number };
   constructor(
     readonly name: string,
     readonly refs: string[],
@@ -126,7 +121,7 @@ export class Expr<T = unknown> {
     readonly sourceColumn?: string,
   ) {}
   alias(name: string): Expr<T> {
-    return new Expr<T>(
+    const alias = new Expr<T>(
       name,
       this.refs,
       this.scope,
@@ -134,6 +129,8 @@ export class Expr<T = unknown> {
       this.reducer,
       this.sourceColumn,
     );
+    alias.windowPercentile = this.windowPercentile;
+    return alias;
   }
   /** A synchronous, null-propagating scalar transformation. */
   apply<R>(fn: (value: T) => R): Expr<R> {
@@ -418,7 +415,9 @@ export class Expr<T = unknown> {
     return this.reduce("median");
   }
   percentile(fraction: number) {
-    return this.aggregate((v) => percentile(v, fraction));
+    const expr = this.aggregate((v) => percentile(v, fraction));
+    expr.windowPercentile = { input: this, fraction };
+    return expr;
   }
   stddev(ddof = 1) {
     return this.reduce("stddev", ddof);
@@ -442,7 +441,7 @@ export class Expr<T = unknown> {
     return this.reduce("anyValue");
   }
   over(spec: WindowSpec = {}): Expr<T> {
-    return over(this, spec);
+    return over(this, spec, this.windowPercentile);
   }
   lag(offset = 1, defaultValue: unknown = null) {
     return lag(this, offset, defaultValue);

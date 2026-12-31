@@ -421,23 +421,36 @@ export function reduce(values: readonly unknown[], op: Reduction, ddof = 1) {
   }
   return state.finish();
 }
-export function percentile(values: readonly unknown[], fraction: number) {
+export function checkFraction(fraction: number) {
   if (!(fraction >= 0 && fraction <= 1)) {
     throw new RangeError("Percentile must be in [0, 1]");
   }
+}
+export function percentile(values: readonly unknown[], fraction: number) {
+  checkFraction(fraction);
   const sorted = values
     .filter((x) => x != null)
     .map(numberValue)
     .sort(compare);
-  if (!sorted.length) {
+  return percentileAt(sorted.length, fraction, (i) => sorted[i]);
+}
+export function percentileAt(
+  count: number,
+  fraction: number,
+  at: (rank: number) => number,
+) {
+  if (!count) {
     return null;
   }
-  const pos = fraction * (sorted.length - 1),
+  const pos = fraction * (count - 1),
     low = Math.floor(pos);
-  const a = sorted[low],
-    b = sorted[Math.ceil(pos)],
+  const a = at(low),
     weight = pos - low;
-  if (weight === 0 || a === b) {
+  if (weight === 0) {
+    return a;
+  }
+  const b = at(low + 1);
+  if (a === b) {
     return a;
   }
   if (weight === 0.5) {

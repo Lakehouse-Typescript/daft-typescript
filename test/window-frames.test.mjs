@@ -102,3 +102,94 @@ test("running frames retain independent list results and validate row bounds", a
     .toColumns();
   assert.deepEqual(id, [[], [0], [0, 1], [0, 1, 2]]);
 });
+
+test("rolling percentiles match stable slice reductions across ordered partitions", async () => {
+  const special = [
+    null,
+    -0,
+    0,
+    -0,
+    Infinity,
+    NaN,
+    5,
+    5,
+    -Infinity,
+    Number.MAX_VALUE,
+    Number.MIN_VALUE,
+    -Number.MAX_VALUE,
+  ];
+  const t = Array.from({ length: 240 }, (_, i) => i);
+  const k = t.map((i) => i % 2);
+  const x = t.map((i) =>
+    i % 2 ? special[(i >> 1) % special.length] : (i * 13) % 29,
+  );
+  const data = fromColumns({ x, t, k });
+  const v = col("x");
+  const stats = [
+    v.median().alias("m"),
+    v.percentile(0).alias("p0"),
+    v.percentile(0.5).alias("p50"),
+    v.percentile(0.95).alias("p95"),
+    v.percentile(1).alias("p100"),
+  ];
+  const partitions = [0, 1].map((key) =>
+    x.filter((_, i) => k[i] === key).reverse(),
+  );
+  for (const rows of [
+    [-2, 1],
+    [-40, 4],
+    [null, -1],
+    [1, null],
+  ]) {
+    const spec = { rows, partitionBy: "k", orderBy: "t", desc: true };
+    const expected = [];
+    for (const i of t) {
+      const partition = partitions[k[i]];
+      const j = partition.length - 1 - Math.floor(i / 2);
+      const start = rows[0] == null ? 0 : Math.max(0, j + rows[0]);
+      const end = rows[1] == null ? partition.length : j + rows[1] + 1;
+      const frame = fromColumns({ x: partition.slice(start, end) });
+      expected.push(...(await frame.agg(stats).collect()));
+    }
+    assert.deepEqual(
+      await data
+        .select(stats.map((e) => e.over(spec)))
+        .collect({ batchSize: 7 }),
+      expected,
+      JSON.stringify(rows),
+    );
+  }
+});
+
+test("percentile windows only validate values inside a frame", async () => {
+  const v = col("x");
+  for (const e of [v.median(), v.percentile(0.75)]) {
+    const past = fromColumns({ x: [1, null, 3, "unused"] });
+    const future = fromColumns({ x: ["unused", 1, null, 3] });
+    assert.deepEqual(
+      await past.select(e.over({ rows: [-1, -1] })).toColumns(),
+      {
+        x: [null, 1, null, 3],
+      },
+    );
+    assert.deepEqual(
+      await future.select(e.over({ rows: [1, 1] })).toColumns(),
+      {
+        x: [1, null, 3, null],
+      },
+    );
+    await assert.rejects(
+      past.select(e.over({ rows: [-1, 0] })).collect(),
+      /Expected a number/,
+    );
+  }
+  for (const fraction of [-0.1, NaN, 1.1]) {
+    const p = v.percentile(fraction).over({ rows: [2, 3] });
+    await assert.rejects(
+      fromColumns({ x: [null] })
+        .select(p)
+        .collect(),
+      /Percentile/,
+    );
+  }
+});
