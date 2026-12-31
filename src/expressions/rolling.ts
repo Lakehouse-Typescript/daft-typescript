@@ -1,5 +1,11 @@
 import { RunningSum } from "../aggregate.js";
-import { compare, lookupKey, numberValue, type LookupKey } from "../core.js";
+import {
+  bool,
+  compare,
+  lookupKey,
+  numberValue,
+  type LookupKey,
+} from "../core.js";
 import type { Reducer } from "../expr.js";
 
 type FrameReader = (start: number, end: number) => unknown;
@@ -46,6 +52,37 @@ function rollingCount(values: unknown[], distinct: boolean): FrameReader {
     }
   }
   return rollingValues(values, update, () => frequencies?.size ?? count);
+}
+
+function rollingAnyValue(values: unknown[]): FrameReader {
+  // The first non-null value remains the answer until it leaves the frame.
+  let cursor = 0;
+  return (start, end) => {
+    cursor = Math.max(cursor, start);
+    while (cursor < end && values[cursor] == null) {
+      cursor++;
+    }
+    return cursor < end ? values[cursor] : null;
+  };
+}
+
+function rollingBoolean(values: unknown[], and: boolean): FrameReader {
+  let trues = 0,
+    falses = 0;
+  function update(value: unknown, delta: number) {
+    const flag = bool(value);
+    if (flag === true) {
+      trues += delta;
+    } else if (flag === false) {
+      falses += delta;
+    }
+  }
+  return rollingValues(values, update, () => {
+    if (!trues && !falses) {
+      return null;
+    }
+    return and ? falses === 0 : trues > 0;
+  });
 }
 
 function rollingSum(values: unknown[], mean: boolean): FrameReader {
@@ -142,6 +179,15 @@ export function rollingFrame(
   }
   const { op } = reducer;
   switch (op) {
+    case "first":
+      return (start, end) => (start < end ? (values[start] ?? null) : null);
+    case "last":
+      return (start, end) => (start < end ? (values[end - 1] ?? null) : null);
+    case "anyValue":
+      return rollingAnyValue(values);
+    case "boolAnd":
+    case "boolOr":
+      return rollingBoolean(values, op === "boolAnd");
     case "countAll":
       return (start, end) => Math.max(0, end - start);
     case "count":

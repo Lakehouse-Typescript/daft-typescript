@@ -60,6 +60,8 @@ Window bounds are inclusive offsets from the current row. A null bound extends t
 
 After ordering a partition, moving `sum`, `mean`, `count`, `countRows` and `countDistinct` add and remove rows as the frame advances. Sums and means retain rounding remainders and track infinities and `NaN` only while they are in the frame. Moving `min` and `max` keep a queue of candidates for scalar values, dates and binary data. Each row enters and leaves the frame at most once, even for wide frames. Extrema over nested values still use the standard per-frame comparison order.
 
+Moving `first()` and `last()` read the frame edges directly, including nulls. `anyValue()` tracks the first non-null value. `aggregate("boolAnd", "flag")` and `aggregate("boolOr", "flag")` count true and false values as rows enter and leave. All five return null for empty frames and frames containing only nulls.
+
 For the 95th percentile of the latest 100 readings per meter, use `col("value").percentile(0.95).over({ ...w, rows: [-99, 0] })`. Moving medians and percentiles reuse sorted blocks as the frame advances. They ignore nulls, return null for an empty frame and use the same interpolation as a standalone aggregate.
 
 `distinct` and `dropDuplicates` keep the first input row for each key. For example, `readings.distinct("meter", lag("value").over(w))` keeps the first reading for each meter and previous value. Window and aggregate keys use the full input across batch boundaries. Ordinary column keys stream one batch at a time.

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregate,
   col,
   countRows,
   fromColumns,
@@ -59,6 +60,7 @@ test("each clipped window agrees with reducing its own slice", async () => {
     countRows(),
     x.first(),
     x.last(),
+    x.anyValue(),
     x.sum(),
     x.mean(),
     x.stddev(),
@@ -96,6 +98,60 @@ test("each clipped window agrees with reducing its own slice", async () => {
         .collect({ batchSize: 2 }),
       expected,
       JSON.stringify(rows),
+    );
+  }
+});
+
+test("moving values and booleans track nulls and expired rows in each partition", async () => {
+  const partitions = [
+    [null, false, true, true, null, null, null, false],
+    [true, null, false, false, null, true, null, null],
+  ];
+  // Interleave both partitions in reverse time order across batch boundaries.
+  const t = partitions[0].flatMap((_, i) => [i, i]).reverse();
+  const g = t.map((_, i) => i % 2);
+  const x = t.map((time, i) => partitions[g[i]][time]);
+  const data = fromColumns({ x, g, t });
+  const ops = ["first", "last", "anyValue", "boolAnd", "boolOr"];
+  for (const rows of [
+    [-2, 0],
+    [-3, -1],
+    [1, 2],
+    [2, null],
+  ]) {
+    const spec = { rows, partitionBy: "g", orderBy: "t" };
+    const expected = t.map((time, i) => {
+      const start = Math.max(0, time + rows[0]);
+      const end = rows[1] == null ? undefined : Math.max(0, time + rows[1] + 1);
+      const frame = partitions[g[i]].slice(start, end);
+      const valid = frame.filter((v) => v != null);
+      return {
+        first: frame[0] ?? null,
+        last: frame.at(-1) ?? null,
+        anyValue: valid[0] ?? null,
+        boolAnd: valid.length ? valid.every(Boolean) : null,
+        boolOr: valid.length ? valid.some(Boolean) : null,
+      };
+    });
+    const result = await data
+      .select(ops.map((op) => aggregate(op, "x").over(spec).alias(op)))
+      .collect({ batchSize: 3 });
+    assert.deepEqual(result, expected, JSON.stringify(rows));
+  }
+});
+
+test("moving booleans validate every included value and skip unused rows", async () => {
+  for (const op of ["boolAnd", "boolOr"]) {
+    const x = aggregate(op, "x");
+    const decisive = op === "boolOr";
+    const data = fromColumns({ x: ["unused", decisive, null] });
+    assert.deepEqual(await data.select(x.over({ rows: [1, 2] })).toColumns(), {
+      x: [decisive, null, null],
+    });
+    const bad = fromColumns({ x: [decisive, "bad"] });
+    await assert.rejects(
+      bad.select(x.over({ rows: [-1, 0] })).collect(),
+      /boolean predicate/,
     );
   }
 });
