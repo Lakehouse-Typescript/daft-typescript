@@ -118,6 +118,29 @@ test("hash joins index one right batch at a time, including duplicate and null k
   }
 });
 
+test("full joins coalesce the source key even when its alias names a payload column", async () => {
+  const left = fromColumns({ id: [1], label: ["left"] });
+  const right = fromColumns({ id: [1, 2], label: ["match", "extra"] });
+  const joined = left.join(right, {
+    on: col("id").alias("label"),
+    how: "full",
+  });
+  assert.deepEqual(await joined.collect({ batchSize: 1 }), [
+    { id: 1, label: "left", "right.label": "match" },
+    { id: 2, label: null, "right.label": "extra" },
+  ]);
+});
+
+test("projecting a computed join keeps both original key values", async () => {
+  const left = fromColumns({ shop: [1], id: [-2] });
+  const right = fromColumns({ shop: [1, 2], id: [2, -2] });
+  const joined = left.join(right, { on: ["shop", col("id").abs()] });
+  assert.deepEqual(await joined.columnNames(), ["shop", "id", "right.id"]);
+  assert.deepEqual(await joined.select("id", "right.id").collect(), [
+    { id: -2, "right.id": 2 },
+  ]);
+});
+
 test("a preview preserves every input needed for filters, aggregates, windows, and caches", async () => {
   const input = fromSource(function* () {
     for (let i = 0; i < 8; i++) {
@@ -140,16 +163,16 @@ test("a preview preserves every input needed for filters, aggregates, windows, a
 test("name discovery skips predicates, sorts and join indexes", async () => {
   const bad = col("id").map(() => assert.fail("unexpected value evaluation"));
   const wrappers = [
-    (d) => d.filter(bad),
-    (d) => d.sort(bad),
-    (d) => d.sort(bad).limit(2),
-    (d) => d.join(range(3), { on: bad }),
-    (d) => range(3).join(d, { on: bad }),
-    (d) => d.joinAsof(range(3), { on: "id" }),
-    (d) => range(3).joinAsof(d, { on: "id" }),
-    (d) => d.dropNull().offset(2).sample(0.5, 10),
+    [(d) => d.filter(bad)],
+    [(d) => d.sort(bad)],
+    [(d) => d.sort(bad).limit(2)],
+    [(d) => d.join(range(3), { on: bad }), ["id", "v", "right.id"]],
+    [(d) => range(3).join(d, { on: bad }), ["id", "right.id", "v"]],
+    [(d) => d.joinAsof(range(3), { on: "id" })],
+    [(d) => range(3).joinAsof(d, { on: "id" })],
+    [(d) => d.dropNull().offset(2).sample(0.5, 10)],
   ];
-  for (const build of wrappers) {
+  for (const [build, names = ["id", "v"]] of wrappers) {
     let closed = 0,
       pulls = 0;
     const input = fromSource(function* () {
@@ -162,7 +185,7 @@ test("name discovery skips predicates, sorts and join indexes", async () => {
       }
     });
     const result = build(input);
-    assert.deepEqual(await result.columnNames(), ["id", "v"], result.explain());
+    assert.deepEqual(await result.columnNames(), names, result.explain());
     assert.deepEqual([pulls, closed], [1, 1]);
   }
 });

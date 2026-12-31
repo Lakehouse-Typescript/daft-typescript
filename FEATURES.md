@@ -73,6 +73,8 @@ For the 95th percentile of the latest 100 readings per meter, use `col("value").
 | `explode`                                          | Expand one list or several equally sized lists. Empty and null lists yield a null row by default. Options include `indexColumn` and `ignoreEmptyAndNull`.                                                                                         |
 | `pivot`, `unpivot`                                 | Aggregate values into named fields or turn fields into variable and value columns.                                                                                                                                                                |
 
+A join combines two key columns when both keys directly reference the same column name. An alias such as `col("id").alias("label")` still combines the two `id` columns and keeps both labels. With a computed key such as `col("id").abs()`, a match can pair `-2` with `2`, so the result keeps both `id` and `right.id`.
+
 ### Pivot values into columns
 
 `pivot` uses the same keys as `groupBy`. For example, a missing channel and the text `"null"` each get their own total. Use aliases for stable report columns.

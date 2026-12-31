@@ -20,7 +20,8 @@ export interface JoinOptions {
   suffix?: string;
   nullEqualsNull?: boolean;
 }
-function joinKeys(options: JoinOptions) {
+type NormalizeKey = (value: unknown) => unknown;
+function joinKeys(options: JoinOptions, normalizeKey?: NormalizeKey) {
   const { on, leftOn, rightOn, how = "inner" } = options;
   if (
     ![
@@ -46,7 +47,19 @@ function joinKeys(options: JoinOptions) {
       "Equijoins require matching key counts. Cross joins take no keys.",
     );
   }
-  return { lk, rk, how };
+  // Only direct references guarantee that the two source columns agree.
+  // An alias can name an unrelated field and a transform can hide differences.
+  const same = new Set<string>();
+  for (let i = 0; i < lk.length; i++) {
+    const name = lk[i].sourceColumn;
+    if (name && name === rk[i].sourceColumn) {
+      same.add(name);
+    }
+  }
+  // SQL USING normalizes numeric keys for matching only.
+  const normalize = (keys: typeof lk) =>
+    normalizeKey ? keys.map((e) => e.apply(normalizeKey)) : keys;
+  return { lk: normalize(lk), rk: normalize(rk), how, same };
 }
 function joinKey(values: unknown[][], i: number, nullEqualsNull = false) {
   if (values.length === 1) {
@@ -56,13 +69,15 @@ function joinKey(values: unknown[][], i: number, nullEqualsNull = false) {
   const parts = values.map((v) => v[i]);
   return !nullEqualsNull && parts.some((v) => v == null) ? null : key(parts);
 }
-export function joinPlan(left: Plan, right: Plan, options: JoinOptions): Plan {
-  const { lk, rk, how } = joinKeys(options);
+export function joinPlan(
+  left: Plan,
+  right: Plan,
+  options: JoinOptions,
+  normalizeKey?: NormalizeKey,
+): Plan {
+  const { lk, rk, how, same } = joinKeys(options, normalizeKey);
   const leftOnly = how === "semi" || how === "anti",
     keepRight = how === "right" || how === "outer" || how === "full";
-  const same = new Set(
-    lk.filter((e, i) => e.name === rk[i].name).map((e) => e.name),
-  );
   const layout = (ln: string[], rn: string[]) =>
     joinLayout(ln, leftOnly ? [] : rn, same, options, keepRight);
   async function buildIndex(ctx: Context) {

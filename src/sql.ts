@@ -11,6 +11,7 @@ import {
 import { type Expr, col, refs } from "./expr.js";
 import { aggregatePlan, resolveColumns, selectPlan } from "./plan.js";
 import { DataFrame, fromRows } from "./frame.js";
+import { joinPlan } from "./joins/hash.js";
 import { parseQuery, parseSql, type SqlSource } from "./sql/parse.js";
 import { expression, sqlKey, type Bindings } from "./sql/expression.js";
 
@@ -204,10 +205,10 @@ function fromTables(
           "FULL JOIN": "outer",
         } as const
       )[join.type];
-      frame = frame.join(next, {
-        on: join.using.map((k) => col(k.name).apply(sqlKey)),
-        how,
-      });
+      const on = join.using.map((k) => k.name);
+      frame = new DataFrame(
+        joinPlan(frame.plan, next.plan, { on, how }, sqlKey),
+      );
     }
   }
   return frame;
