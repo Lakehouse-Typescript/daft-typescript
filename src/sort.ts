@@ -1,12 +1,27 @@
-import { comparator, ordering, type Row, type SortOptions } from "./core.js";
+import { comparator, type Row, type SortOptions } from "./core.js";
 import { Batch, refs, type Expr } from "./expr.js";
 import {
-  batches,
   emptyBatch,
+  materialize,
   slicePlan,
-  transform,
+  split,
   type Plan,
 } from "./plan.js";
+
+function allRows(width: number, options: SortOptions) {
+  const order = comparator(width, options);
+  const items: { row: Row; values: unknown[] }[] = [];
+  function addBatch(b: Batch, vectors: unknown[][]) {
+    const read = b.rowReader();
+    for (let i = 0; i < b.length; i++) {
+      items.push({ row: read(i), values: vectors.map((v) => v[i]) });
+    }
+  }
+  function rows() {
+    return items.sort((a, b) => order(a.values, b.values)).map((c) => c.row);
+  }
+  return { addBatch, rows };
+}
 
 interface Candidate {
   row?: Row;
@@ -92,60 +107,49 @@ export function sortPlan(
 ): Plan {
   const columns = keys.map((e) => e.name).join(", ");
   const uses = refs(keys);
-  const sorted = transform(
-    parent,
-    `Sort [${columns}]`,
-    async (b, ctx) => {
-      const cmp = ordering(await b.vectors(keys), options);
-      return new Batch(
-        b.names,
-        b.rows
-          .map((_, i) => i)
-          .sort(cmp)
-          .map((i) => b.rows[i]),
-        ctx,
-        b.arrowSchema,
-      );
-    },
-    { global: true, uses, preservesNames: true },
-  );
-  // With no output fields all rows are interchangeable. Keep just the page bounds.
-  const plan: Plan = {
-    ...sorted,
-    run: (ctx, maxRows) =>
-      ctx.projection?.length === 0
-        ? parent.run(ctx, maxRows)
-        : sorted.run(ctx, maxRows),
-  };
-  if (keys.every((e) => e.scope === "row" || e.scope === "literal")) {
-    plan.top = (n) => ({
-      label: `Top ${n} [${columns}]`,
+  const rowOnly = keys.every((e) => e.scope === "row" || e.scope === "literal");
+  function build(n?: number): Plan {
+    return {
+      label: `${n == null ? "Sort" : `Top ${n}`} [${columns}]`,
       parents: [parent],
       names: parent.names,
-      arrow: sorted.arrow,
+      arrow: parent.arrow === "view" ? "typed" : parent.arrow,
+      top: rowOnly && n == null ? build : undefined,
       async *run(ctx, maxRows) {
         if (ctx.schemaOnly) {
           yield await emptyBatch(parent, ctx);
           return;
         }
+        // With no output fields only the page bounds matter.
         if (ctx.projection?.length === 0) {
-          yield* slicePlan(parent, 0, n).run(ctx, maxRows);
+          const page = n == null ? parent : slicePlan(parent, 0, n);
+          yield* page.run(ctx, maxRows);
           return;
         }
-        const top = topRows(n, keys.length, options);
-        let names: string[] = [];
+        const sorted =
+          n == null
+            ? allRows(keys.length, options)
+            : topRows(n, keys.length, options);
+        let names = parent.names ?? [];
         let fields: Batch["arrowSchema"];
         const projection = ctx.projection
           ? [...new Set([...ctx.projection, ...uses])]
           : undefined;
-        for await (const b of parent.run({ ...ctx, projection })) {
+        const input = { ...ctx, projection };
+        // A limit must not change the batches seen by row-key callbacks.
+        const source = rowOnly
+          ? parent.run(input)
+          : [await materialize(parent, input)];
+        for await (const b of source) {
+          ctx.signal?.throwIfAborted();
           names = b.names;
           fields = b.arrowSchema;
-          top.addBatch(b, await b.vectors(keys));
+          sorted.addBatch(b, await b.vectors(keys));
         }
-        yield* batches(top.rows(), ctx, names, Infinity, fields);
+        ctx.signal?.throwIfAborted();
+        yield* split(new Batch(names, sorted.rows(), ctx, fields), ctx);
       },
-    });
+    };
   }
-  return plan;
+  return build();
 }

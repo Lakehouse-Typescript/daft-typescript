@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { col, fromColumns, fromSource, range, sql } from "daft-typescript";
+import {
+  col,
+  fromColumns,
+  fromSource,
+  range,
+  rowNumber,
+  sql,
+} from "daft-typescript";
 
 test("schema inference merges nullable fields, numeric types and shapes across batches", async () => {
   const data = fromColumns({
@@ -112,4 +119,33 @@ test("ordered pages bound the heap and preserve tie order through multiple offse
     [],
   );
   assert.deepEqual(await sorted.offset(3).limit(0).collect(), []);
+});
+
+test("full and bounded sorts evaluate keys in the same input batches", async () => {
+  const data = fromColumns({ id: [0, 1, 2, 3, 4], v: [0, 1, null, 3, 4] });
+  const options = { batchSize: 2 };
+  for (const batchSize of [undefined, 20]) {
+    const position = col("v").mapBatches((xs) => xs.map((_, i) => i), {
+      batchSize,
+    });
+    const sorted = data
+      .sort(position, { desc: true, nullsFirst: false })
+      .select("id");
+    const page = sorted.offset(1).limit(2);
+    assert.match(page.explain(), /Top 3/);
+    assert.deepEqual(await sorted.toColumns(options), { id: [1, 0, 3, 4, 2] });
+    assert.deepEqual(await page.toColumns(options), { id: [0, 3] });
+  }
+});
+
+test("window and aggregate sort keys see all rows before a limit", async () => {
+  const options = { batchSize: 2 };
+  const rank = rowNumber().over({ orderBy: "id" });
+  for (const [key, id] of [
+    [rank, [4, 3]],
+    [col("id").sum(), [0, 1]],
+  ]) {
+    const page = range(5).sort(key, true).limit(2);
+    assert.deepEqual(await page.toColumns(options), { id });
+  }
 });
