@@ -9,6 +9,7 @@ import {
   type Selection,
 } from "../expr.js";
 import { WindowBatch, SelectedBatch } from "./batch.js";
+import { rollingFrame } from "./rolling.js";
 import { rollingPercentile } from "./rolling-percentile.js";
 export interface WindowSpec extends SortOptions {
   partitionBy?: Selection;
@@ -53,9 +54,10 @@ export function over<T>(
     const input = quantile?.input ?? reducer?.input;
     const values = input && (await b.vector(input));
     const select =
-      quantile &&
       values &&
-      rollingPercentile(values, quantile.fraction, endAt(n - 1));
+      (quantile
+        ? rollingPercentile(values, quantile.fraction, endAt(n - 1))
+        : rollingFrame(reducer, values, lower, upper));
     // Growing frames append each input once. Lists need independent snapshots.
     const running =
       lower === null &&

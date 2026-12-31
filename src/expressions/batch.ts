@@ -202,8 +202,8 @@ export class Batch {
   }
 }
 
-// A window reorders and slices rows. Evaluate row inputs in the original
-// batch so overlapping frames and separate windows share the same values.
+// Only aggregates are local to the frame. Row expressions and inputs to
+// lag/lead that have their own window must see the original batch.
 export class WindowBatch extends Batch {
   constructor(
     private readonly source: Batch,
@@ -220,7 +220,7 @@ export class WindowBatch extends Batch {
     if (expr.scope === "literal") {
       return this.source.eval(expr);
     }
-    if (expr.scope !== "row") {
+    if (expr.scope === "aggregate") {
       return super.eval(expr);
     }
     const values = await this.source.eval(expr);

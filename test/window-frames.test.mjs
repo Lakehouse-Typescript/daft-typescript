@@ -1,6 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { col, countRows, fromColumns, lag, range } from "daft-typescript";
+import {
+  col,
+  countRows,
+  fromColumns,
+  lag,
+  lead,
+  range,
+  rowNumber,
+} from "daft-typescript";
 
 test("overlapping windows share row inputs across partitions, shifts and custom reductions", async () => {
   const data = fromColumns({
@@ -192,4 +200,93 @@ test("percentile windows only validate values inside a frame", async () => {
       /Percentile/,
     );
   }
+});
+
+test("lag and lead preserve the input window's own partitions and order", async () => {
+  const data = fromColumns({ g: ["a", "b", "a", "b"], t: [3, 2, 1, 4] });
+  const position = rowNumber().over({ orderBy: "t" });
+  const group = { partitionBy: "g", orderBy: "t" };
+  const shifts = (input) => [
+    lag(input).over(group).alias("prev"),
+    lead(input).over(group).alias("next"),
+  ];
+  const inline = data.select(shifts(position));
+  const staged = data.withColumn("n", position).select(shifts("n"));
+  for (const batchSize of [1, 2, 8]) {
+    const expected = await staged.toColumns({ batchSize });
+    assert.deepEqual(expected, {
+      prev: [1, null, null, 2],
+      next: [null, 4, 3, null],
+    });
+    assert.deepEqual(await inline.toColumns({ batchSize }), expected);
+  }
+});
+
+test("rolling extrema keep the first tie and counts use distinct key identity", async () => {
+  const values = [1n, 1, -0, 0, null, NaN, NaN, 2n];
+  const x = col("x");
+  const w = { rows: [-1, 1] };
+  const query = fromColumns({ x: values }).select(
+    x.min().over(w).alias("min"),
+    x.max().over(w).alias("max"),
+    x.count().over(w).alias("count"),
+    x.countDistinct().over(w).alias("unique"),
+  );
+  assert.deepEqual(await query.toColumns({ batchSize: 2 }), {
+    min: [1n, -0, -0, -0, 0, NaN, 2n, 2n],
+    max: [1n, 1n, 1, -0, NaN, NaN, NaN, NaN],
+    count: [2, 3, 3, 2, 2, 2, 3, 2],
+    unique: [2, 3, 2, 1, 2, 1, 2, 2],
+  });
+});
+
+test("rolling distinct counts expire the last equal key per partition", async () => {
+  const data = fromColumns({
+    g: ["a", "b", "a", "b", "a", "a", "a"],
+    x: [{ a: 1, b: 2 }, null, { b: 2, a: 1 }, null, {}, {}, null],
+  });
+  const w = { partitionBy: "g", rows: [-1, 0] };
+  const result = await data
+    .select(col("x").countDistinct().over(w))
+    .toColumns({ batchSize: 1 });
+  assert.deepEqual(result.x, [1, 0, 1, 0, 2, 1, 1]);
+});
+
+test("rolling minima avoid comparing unrelated nested fields", async () => {
+  const data = fromColumns({ x: [[0], [1, "x"], [1, 2]] });
+  const result = await data
+    .select(
+      col("x")
+        .min()
+        .over({ rows: [-2, 0] }),
+    )
+    .toColumns();
+  assert.deepEqual(result.x, [[0], [0], [0]]);
+});
+
+test("wide moving windows do linear work on ordered values", async () => {
+  let reads = 0;
+  class Stamp extends Date {
+    getTime() {
+      reads++;
+      return super.getTime();
+    }
+  }
+  const n = 512;
+  const data = fromColumns({
+    x: Array.from({ length: n }, (_, i) => new Stamp(i)),
+  });
+  const x = col("x");
+  const w = { rows: [-127, 0] };
+  const result = await data
+    .select(
+      x.min().over(w).alias("min"),
+      x.max().over(w).alias("max"),
+      x.countDistinct().over(w).alias("unique"),
+    )
+    .toColumns();
+  assert.ok(reads <= 16 * n, `read ${reads} timestamps for ${n} rows`);
+  assert.equal(result.min.at(-1).getTime(), n - 128);
+  assert.equal(result.max.at(-1).getTime(), n - 1);
+  assert.equal(result.unique.at(-1), 128);
 });
