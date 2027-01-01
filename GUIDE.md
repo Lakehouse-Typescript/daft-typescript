@@ -310,6 +310,14 @@ console.log(await orders.select("id").collect()); // [{ id: 9007199254740993n }]
 
 Columns can be names or objects with a `name` field. Use unique, nonempty aliases, one value per column and `null` for SQL NULL. The frame takes a snapshot of collected rows and keeps native values such as `bigint` and byte arrays.
 
+For positional results, use a tuple such as
+`QueryResult<readonly [bigint, string | null], readonly ["id", "item"]>`.
+The same column tuple works with `QueryStream` and `QueryOpener`.
+An inline selection or a list declared with `as const` keeps each field's
+type. With `select(["id", ...names])`, `id` stays required and the fields
+chosen at runtime are optional. Check for `undefined` to distinguish a
+missing field from a SQL `null`.
+
 For streaming results, `fromQueryStream` accepts a factory that returns column
 names and an async iterable of rows. Each action opens a fresh cursor. For
 example, with a `doris-typescript` database named `db` and a `sales` table,

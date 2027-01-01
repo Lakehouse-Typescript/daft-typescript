@@ -35,6 +35,7 @@ import { sortPlan } from "./sort.js";
 import {
   queryResultPlan,
   queryStreamPlan,
+  type QueryColumns,
   type QueryOpener,
   type QueryResult,
 } from "./query.js";
@@ -76,7 +77,6 @@ import { GroupedDataFrame, columnReduction } from "./frame/groups.js";
 import {
   fromColumns,
   fromRows,
-  type RowOf,
   type Normalize,
 } from "./frame/sources.js";
 import {
@@ -101,9 +101,63 @@ function list<T>(items: T | readonly T[]): readonly T[] {
   return Array.isArray(items) ? items : [items as T];
 }
 export type ColumnMap = Record<string, unknown>;
-type QueryRecord<R extends object> = [R] extends [readonly unknown[]]
-  ? Row
-  : RowOf<R>;
+type ColumnLabel<C> = C extends { readonly name: infer N extends string }
+  ? N
+  : C & string;
+type Slots<C> = keyof C & `${number}`;
+
+// A choice in one slot supplies just one name. Keep fixed siblings required.
+type FixedLabel<N extends string, All = N> = N extends unknown
+  ? [All] extends [N]
+    ? Record<never, never> extends Record<N, unknown>
+      ? never
+      : N
+    : never
+  : never;
+type CellAt<R extends readonly unknown[], I> = [R] extends [never]
+  ? unknown
+  : I extends keyof R
+    ? R[I]
+    : R[number];
+type PositionalRow<
+  C extends QueryColumns,
+  R extends readonly unknown[],
+> = C extends QueryColumns
+  ? {
+      [I in Slots<C> as FixedLabel<ColumnLabel<C[I]>>]: CellAt<R, I>;
+    } & (number extends C["length"]
+      ? Partial<Record<ColumnLabel<C[number]>, CellAt<R, number>>>
+      : string extends ColumnLabel<C[number]>
+        ? Partial<Record<string, CellAt<R, number>>>
+        : { [I in Slots<C> as ColumnLabel<C[I]>]?: CellAt<R, I> })
+  : never;
+
+// A variadic tuple exposes indexed keys for its prefix only.
+type FixedSuffix<
+  C extends readonly string[],
+  Found extends string = never,
+> = C extends readonly [
+  ...infer Rest extends string[],
+  infer Last extends string,
+]
+  ? FixedSuffix<Rest, Found | FixedLabel<Last>>
+  : Found;
+type FixedKeys<C extends readonly string[]> =
+  | {
+      [I in Slots<C>]: FixedLabel<C[I]>;
+    }[Slots<C>]
+  | (number extends C["length"] ? FixedSuffix<C> : never);
+type Selected<R, C extends readonly string[]> = C extends readonly string[]
+  ? Required<Pick<R, keyof R & FixedKeys<C>>> &
+      Partial<Pick<R, keyof R & C[number]>>
+  : never;
+type QueryRecord<R extends object, C extends QueryColumns> = [R] extends [
+  readonly unknown[],
+]
+  ? PositionalRow<C, R>
+  : {
+      [K in keyof R as K extends string ? K : never]: Exclude<R[K], undefined>;
+    };
 type Added<F extends ColumnMap> = {
   [K in keyof F]: F[K] extends Expr<infer V> ? V | null : Normalize<F[K]>;
 };
@@ -113,8 +167,8 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   static fromRows<R extends object>(rows: readonly R[]) {
     return fromRows(rows);
   }
-  static fromQueryResult<Q extends QueryResult>(result: Q) {
-    return new DataFrame<QueryRecord<Q["rows"][number]>>(
+  static fromQueryResult<const Q extends QueryResult>(result: Q) {
+    return new DataFrame<QueryRecord<Q["rows"][number], Q["columns"]>>(
       queryResultPlan(result),
     );
   }
@@ -126,10 +180,12 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   col(name: string) {
     return col(name);
   }
-  select<K extends keyof T & string>(...items: K[]): DataFrame<Pick<T, K>>;
-  select<K extends keyof T & string>(
-    items: readonly K[],
-  ): DataFrame<Pick<T, K>>;
+  select<const C extends readonly (keyof T & string)[]>(
+    ...items: C
+  ): DataFrame<Selected<T, C>>;
+  select<const C extends readonly (keyof T & string)[]>(
+    items: C,
+  ): DataFrame<Selected<T, C>>;
   select(...items: Selection[]): DataFrame;
   select(...items: Selection[]): DataFrame {
     return new DataFrame(selectPlan(this.plan, expressions(items)));
@@ -480,8 +536,11 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
 
 export const fromQueryResult = DataFrame.fromQueryResult;
 /** Open a fresh query cursor for each execution of the plan. */
-export function fromQueryStream<R extends object>(open: QueryOpener<R>) {
-  return new DataFrame<QueryRecord<R>>(queryStreamPlan(open));
+export function fromQueryStream<
+  R extends object,
+  const C extends QueryColumns = QueryColumns,
+>(open: QueryOpener<R, C>) {
+  return new DataFrame<QueryRecord<R, C>>(queryStreamPlan(open));
 }
 export function concat(frames: readonly DataFrame[]) {
   if (!frames.length) {

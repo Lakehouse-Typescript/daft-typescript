@@ -2,7 +2,7 @@
 
 Work with tables, images, text, audio and video in the same lazy DataFrame. Define the pipeline in TypeScript, run it in batches on Node.js and search the vectors it produces. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/).
 
-Node.js 22.15+ · [Quick start](#quick-start) · [Next step](#reuse-an-export) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#reuse-an-export) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
@@ -41,3 +41,17 @@ page extraction, run `npm install unpdf` alongside `daft-typescript`.
 The [shipment replay](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs/blob/main/docs/guides/shipment-replay.md) saves a versioned object receipt. Use it to reopen the same five shipments after another upload, then compare the SQL result with the vector search.
 
 [DataFrame guide](GUIDE.md) · [Examples](examples) · [Development](GUIDE.md#development)
+
+## Install from source
+
+From the repository root, build the package and try it in a temporary project.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+(cd "$app" && node --input-type=module -e "import { fromRows } from 'daft-typescript'; console.log((await fromRows([{ id: 1 }]).collect()).length)")
+```
+
+The frame contains one row, so the last command prints `1`.

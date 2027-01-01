@@ -7,18 +7,28 @@ import {
 import { Batch } from "./expr.js";
 import { batches, scan, type Plan } from "./plan.js";
 
-type QueryColumns = readonly (string | { readonly name: string })[];
-export interface QueryResult<R extends object = object> {
-  readonly columns: QueryColumns;
+export type QueryColumns = readonly (string | { readonly name: string })[];
+/** The collected rows and ordered column names of a SQL query. */
+export interface QueryResult<
+  R extends object = object,
+  C extends QueryColumns = QueryColumns,
+> {
+  readonly columns: C;
   readonly rows: readonly R[];
 }
-export interface QueryStream<R extends object = object> {
-  readonly columns: QueryColumns;
+export interface QueryStream<
+  R extends object = object,
+  C extends QueryColumns = QueryColumns,
+> {
+  readonly columns: C;
   readonly rows: AsyncIterable<R>;
 }
-export type QueryOpener<R extends object> = (
+export type QueryOpener<
+  R extends object,
+  C extends QueryColumns = QueryColumns,
+> = (
   options: Pick<ExecutionOptions, "signal">,
-) => MaybePromise<QueryStream<R>>;
+) => MaybePromise<QueryStream<R, C>>;
 
 function columnNames(columns: QueryColumns) {
   if (!Array.isArray(columns)) {

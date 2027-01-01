@@ -44,7 +44,7 @@ export type ParquetSource =
 export type ParquetSourceFactory = (options: {
   signal?: AbortSignal;
 }) => AsyncIterable<ParquetSource>;
-type ParquetInput =
+export type ParquetInput =
   ParquetSource | readonly ParquetSource[] | ParquetSourceFactory;
 
 function parquetType(name: string, values: unknown[]): ParquetType {

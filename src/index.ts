@@ -28,6 +28,7 @@ export {
   type ArrowBatchSource,
   type BatchMapper,
   type MapOptions,
+  type ColumnMap,
 } from "./frame.js";
 export {
   Expr,
@@ -40,7 +41,12 @@ export {
   type CastType,
 } from "./expr.js";
 export type { Source } from "./plan.js";
-export type { QueryResult, QueryStream } from "./query.js";
+export type {
+  QueryColumns,
+  QueryResult,
+  QueryStream,
+  QueryOpener,
+} from "./query.js";
 export type { Reduction } from "./aggregate.js";
 export type {
   JoinOptions,
@@ -109,6 +115,7 @@ export {
   type ImageOptions,
   type PixelOptions,
   type ImageCodec,
+  type Raster,
 } from "./images.js";
 export {
   audioValue,
@@ -141,3 +148,6 @@ export {
 } from "./vectors.js";
 export { sql, sqlExpr, sqlExpr as sql_expr } from "./sql.js";
 export { rayBatches } from "./ray.js";
+export type { RowOf } from "./frame/sources.js";
+export type { RangeSource } from "./storage/ranges.js";
+export type { ParquetInput } from "./storage/parquet.js";
