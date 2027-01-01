@@ -1,3 +1,4 @@
+import * as parquet from "parquet-typescript";
 import { localFile, type RangeSource } from "./ranges.js";
 import {
   streamParquet,
@@ -36,6 +37,8 @@ export interface ReadParquetOptions extends ParquetReadOptions {
   /** Select top-level fields by name. */
   columns?: readonly string[];
   timestamps?: "ticks" | "date";
+  /** Select the unit for legacy INT96 timestamps. Modern TIMESTAMP annotations keep their units. */
+  int96Unit?: "us" | "ns";
 }
 /** A single Parquet file. The caller owns any supplied range reader. */
 export type ParquetSource =
@@ -252,7 +255,11 @@ function parquetLimit(limit: number | bigint | undefined) {
 }
 
 type TimestampField = { name: string; scale: bigint };
-function timestampFields(layout: ParquetFileLayout, names: string[]) {
+function timestampFields(
+  layout: ParquetFileLayout,
+  names: string[],
+  int96Unit: "us" | "ns",
+) {
   const times: TimestampField[] = [];
   const selected = new Set(names);
   for (const { element } of layout.tree.children) {
@@ -268,8 +275,10 @@ function timestampFields(layout: ParquetFileLayout, names: string[]) {
     ) {
       continue;
     }
-    // The reader normalizes millisecond and INT96 values to microseconds.
-    const nanos = logical?.type === "TIMESTAMP" && logical.unit === "NANOS";
+    const nanos =
+      element.type === "INT96"
+        ? int96Unit === "ns"
+        : logical?.type === "TIMESTAMP" && logical.unit === "NANOS";
     times.push({ name, scale: nanos ? 1_000_000n : 1_000n });
   }
   return times;
@@ -336,9 +345,14 @@ export function readParquet(
           throw new Error("Parquet file schemas differ");
         }
         previous = names;
-        const { timestamps, ...readOptions } = options;
+        const { timestamps, int96Unit, ...readOptions } = options;
+        // Older Parquet readers only expose microseconds and reject unknown options.
+        const unit =
+          int96Unit ??
+          ("int96Units" in parquet && timestamps !== "date" ? "ns" : "us");
         const rows = streamParquet(file, {
           ...readOptions,
+          ...(unit !== "us" && { int96Unit: unit }),
           columns: names,
           signal,
           limit: remaining,
@@ -348,7 +362,7 @@ export function readParquet(
           return;
         }
         const times =
-          timestamps === "date" ? timestampFields(layout, names) : [];
+          timestamps === "date" ? timestampFields(layout, names, unit) : [];
         for await (const b of batches(rows, ctx, names)) {
           convertDates(b, times);
           yield b;

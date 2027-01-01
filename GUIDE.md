@@ -1,6 +1,8 @@
 # Daft DataFrames for tables, files and media
 
-[Quick start](README.md) · [Parquet](#scan-parquet-from-object-storage) · [Arrow](#stream-arrow-batches) · [SQL results](#read-sql-results) · [Images](#prepare-image-batches) · [Development](#development)
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Features](FEATURES.md)
+
+[Parquet](#scan-parquet-from-object-storage) · [Arrow](#stream-arrow-batches) · [SQL results](#read-sql-results) · [Images](#prepare-image-batches) · [Development](#development)
 
 ## Query a table
 
@@ -269,7 +271,7 @@ Run the [in-memory example](examples/partition-preview.mjs) in a project with lo
 node node_modules/daft-typescript/examples/partition-preview.mjs
 ```
 
-For a range source, `columnNames()` reads the first file’s header and footer. The default timestamp mode keeps the reader’s integer ticks. Use `timestamps: "date"` for top-level JavaScript dates. Each timestamp maps to the millisecond containing it, so one microsecond before the Unix epoch becomes `1969-12-31T23:59:59.999Z`.
+For a range source, `columnNames()` reads the first file’s header and footer. The default timestamp mode keeps the reader’s integer ticks. For legacy INT96 columns, readers with `int96Units` support use nanosecond ticks and earlier readers use microseconds. Set `int96Unit: "ns"` for exact nanosecond joins or `int96Unit: "us"` for a wider date range. Use `timestamps: "date"` for top-level JavaScript dates. Each timestamp maps to the millisecond containing it, so one microsecond before the Unix epoch becomes `1969-12-31T23:59:59.999Z`.
 
 ### Match events by timestamp
 

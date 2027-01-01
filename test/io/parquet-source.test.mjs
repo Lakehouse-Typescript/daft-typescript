@@ -433,3 +433,35 @@ test("a partial window still propagates source errors and cancellation", async (
     );
   }
 });
+
+test("legacy INT96 timestamps keep exact ticks and floor dates before the epoch", async () => {
+  // PyArrow wrote this single INT96 column with use_deprecated_int96_timestamps=True.
+  const { readFile } = await import("node:fs/promises");
+  const parquet = await import("parquet-typescript");
+  const input = await readFile(
+    new URL("./nanosecond-quotes.parquet", import.meta.url),
+  );
+  const start = 1_700_000_000_000_000_000n;
+  const ticks = async (options) =>
+    (await readParquet(input, options).collect()).map((row) => row.at);
+  const micros = [-1n, null, start / 1000n, start / 1000n];
+  assert.deepEqual(await ticks({ int96Unit: "us" }), micros);
+  assert.deepEqual(await ticks({ timestamps: "date" }), [
+    new Date(-1),
+    null,
+    new Date(Number(start / 1000000n)),
+    new Date(Number(start / 1000000n)),
+  ]);
+  if ("int96Units" in parquet) {
+    const nanos = [-1n, null, start, start + 2n];
+    assert.deepEqual(await ticks(), nanos);
+    assert.deepEqual(await ticks({ int96Unit: "ns" }), nanos);
+    assert.deepEqual(
+      await ticks({ int96Unit: "ns", timestamps: "date" }),
+      await ticks({ timestamps: "date" }),
+    );
+  } else {
+    assert.deepEqual(await ticks(), micros);
+    await assert.rejects(ticks({ int96Unit: "ns" }), /int96Unit/);
+  }
+});

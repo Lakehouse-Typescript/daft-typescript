@@ -1,5 +1,9 @@
 # Feature guide
 
+[Project overview](README.md) · [Quick start](README.md#quick-start) · [Guide](GUIDE.md)
+
+[Rows, expressions and types](#rows-expressions-and-types) · [Relational operations](#relational-operations) · [Execution and memory](#execution-and-memory) · [Files and storage](#files-and-storage) · [Media and models](#media-and-models) · [SQL](#sql)
+
 [Daft TypeScript](README.md) runs a local, lazy DataFrame plan. Its API uses camelCase with selected Python aliases such as `from_pydict`, `with_column`, `groupby`, `to_pylist` and `read_parquet`. Import functions individually or use the `functions` namespace.
 
 ## Rows, expressions and types

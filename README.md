@@ -2,7 +2,7 @@
 
 Work with tables, images, text, audio and video in the same lazy DataFrame. Define the pipeline in TypeScript, run it in batches on Node.js and search the vectors it produces. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/).
 
-Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Next step](#reuse-an-export) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
+Node.js 22.15+ · [Quick start](#quick-start) · [Install from source](#install-from-source) · [Reuse an export](#reuse-an-export) · [Features](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/daft-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE)
 
 ## Quick start
 
