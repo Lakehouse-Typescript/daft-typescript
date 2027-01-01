@@ -11,13 +11,13 @@
 | Project columns   | `select`, `withColumn`, `withColumns`, `rename`, `exclude`, `drop`                                                                             |
 | Inspect a plan    | `explain`, `columnNames`, `schema`, `describe`, `summarize`, `head`, `show`                                                                    |
 | Consume results   | `collect`, `iterRows`, `intoBatches`, `toColumns`, `toArrow`, `intoArrowBatches`, `toArrowStream`, `toParquetStream`, `countRows`              |
-| Reuse results     | `cache` shares an in-flight execution and retries after a failed execution.                                                                    |
+| Reuse results     | `cache` shares an in-flight execution and retries on error.                                                                    |
 
 Use strings as column names in selections and grouping keys. Expression operands use ordinary JavaScript values as literals. Write `col("price").mul(col("units"))` to combine columns and `col("price").mul(2)` to scale a column. `lit(value)` constructs a literal expression. `withColumns` evaluates each field against the input frame. Chain two calls when the second expression depends on a newly created column.
 
-Missing row fields and `undefined` become `null`. A predicate keeps rows that evaluate to true. Comparisons propagate nulls, `eqNullSafe` matches two nulls, and `and` and `or` use three-valued logic. `when(condition, value).otherwise(fallback)` returns null for a null condition. SQL CASE evaluates a null condition as a fallthrough. `isNull`, `notNull`, `fillNull`, `coalesce`, `isNaN`, `fillNaN`, `dropNull` and `dropNaN` handle missing or floating-point values.
+Omitted row fields and `undefined` become `null`. A predicate keeps rows that evaluate to true. Comparisons propagate nulls, `eqNullSafe` matches two nulls, and `and` and `or` use three-valued logic. `when(condition, value).otherwise(fallback)` returns null for a null condition. SQL CASE evaluates a null condition as a fallthrough. `isNull`, `notNull`, `fillNull`, `coalesce`, `isNaN`, `fillNaN`, `dropNull` and `dropNaN` handle missing or floating-point values.
 
-`coalesce`, `fillNull`, `fillNaN` and `when` evaluate row callbacks and casts only where their results are needed. For example, `col("price").fillNull(col("backup").cast("int"))` parses the backup price for rows with a missing price. Window expressions keep their full partitions when used inside a branch.
+`coalesce`, `fillNull`, `fillNaN` and `when` evaluate row callbacks and casts only where their results are needed. For example, `col("price").fillNull(col("backup").cast("int"))` parses the backup price when the primary price is null. Window expressions keep their full partitions when used inside a branch.
 
 | Expression family | Examples                                                                                                                                                                |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -146,7 +146,7 @@ console.log(snapshot.numRows); // 2n
 The default `create` mode starts a new dataset. Choose `append` for fresh rows in an
 existing dataset. Both publish one version per nonempty batch. The first batch
 sets the Arrow schema. Supply `schema` for empty inputs or optional fields with
-initially missing values. Each successful batch stays visible after interruption.
+values that first appear in later batches. Each successful batch stays visible after interruption.
 
 In `resume` mode, supply a stable string, bigint or safe integer key. The writer
 creates the dataset on first use. It checks each batch against the stored key
