@@ -1,4 +1,4 @@
-# Daft TypeScript
+# Daft TypeScript - Multimodal DataFrames for text, images, audio and video
 
 Work with tables, images, text, audio and video in the same lazy DataFrame. Define the pipeline in TypeScript, run it in batches on Node.js and search the vectors it produces. This independent implementation follows [Daft’s multimodal model](https://docs.daft.ai/en/stable/modalities/overview/).
 

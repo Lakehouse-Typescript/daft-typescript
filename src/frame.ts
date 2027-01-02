@@ -73,7 +73,8 @@ import {
 } from "./storage.js";
 import type { Reduction } from "./aggregate.js";
 import { inspectFields, profilePlan } from "./profile.js";
-import { GroupedDataFrame, columnReduction } from "./frame/groups.js";
+import { GroupedOperations } from "./frame/groups.js";
+import { columnReduction } from "./frame/group-reduction.js";
 import {
   fromColumns,
   fromRows,
@@ -87,7 +88,11 @@ import {
 } from "./frame/operations.js";
 export { fromRows, fromColumns, range, fromSource } from "./frame/sources.js";
 export { fromArrow, type ArrowBatchSource } from "./frame/arrow.js";
-export { GroupedDataFrame } from "./frame/groups.js";
+export class GroupedDataFrame extends GroupedOperations {
+  constructor(frame: DataFrame, keys: Expr[]) {
+    super(frame.plan, keys, (plan) => new DataFrame(plan));
+  }
+}
 export type { BatchMapper, MapOptions } from "./frame/operations.js";
 
 function expressions(items: readonly Selection[]) {
@@ -369,7 +374,7 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
     return this.select(aggs);
   }
   private reduceColumns(op: Reduction, items: Selection[]) {
-    return columnReduction(this.plan, [], op, items);
+    return new DataFrame(columnReduction(this.plan, [], op, items));
   }
   sum(...items: Selection[]) {
     return this.reduceColumns("sum", items);
