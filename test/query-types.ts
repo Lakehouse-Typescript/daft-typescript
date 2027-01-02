@@ -112,3 +112,17 @@ const tail: string = suffix.sku;
 // @ts-expect-error The list preceding sku can be empty.
 const rest: number | null = suffix.units;
 void [tail, rest];
+
+const columnar = fromQueryStream(() => ({
+  columns: [{ name: "id" }, { name: "item" }],
+  batches: (async function* () {
+    yield {
+      rowCount: 1,
+      vectors: [{ get: () => 1n }, { get: (): string | null => null }] as const,
+    };
+  })(),
+}));
+const columnarOrders: Promise<Order[]> = columnar.collect();
+// @ts-expect-error The id vector supplies bigint values.
+const wrongVector: Promise<{ id: string }[]> = columnar.collect();
+void [columnarOrders, wrongVector];

@@ -687,3 +687,18 @@ test("scalar and batch functions can handle nulls explicitly", async () => {
     price: ["2.00", null],
   });
 });
+
+test("aggregate callbacks can mutate their copy and retain null positions", async () => {
+  const frame = fromRows([{ v: 1 }, { v: null }, { v: 3 }]);
+  const v = frame.col("v");
+  const rows = await frame
+    .select(
+      v.aggregate((xs) => xs.pop()).alias("last"),
+      v.aggregate((xs) => xs.reverse()).alias("reversed"),
+      v.aggregate((xs) => xs).alias("original"),
+    )
+    .collect();
+  assert.deepEqual(rows, [
+    { last: 3, reversed: [3, null, 1], original: [1, null, 3] },
+  ]);
+});

@@ -207,3 +207,17 @@ udf((n: number | null) => n ?? 0, { skipNulls: false })(amounts);
 batchUdf((xs: (number | null)[]) => xs.map((n) => n ?? 0), { skipNulls })(
   amounts,
 );
+
+export async function columnContracts(key: "id" | "label", dynamic: string) {
+  typed.col("label").aggregate((values) => {
+    // @ts-expect-error Aggregate inputs include null positions.
+    values.map((value) => value.toUpperCase());
+    return values.map((value) => value?.toUpperCase());
+  });
+  const [row] = await typed.withColumn(key, 1).collect();
+  // @ts-expect-error Writing id keeps the original label.
+  row!.label.toFixed();
+  const [other] = await typed.withColumn(dynamic, "value").collect();
+  // @ts-expect-error A dynamic key could replace id.
+  other!.id.toFixed();
+}

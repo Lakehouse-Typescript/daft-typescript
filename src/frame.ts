@@ -35,6 +35,8 @@ import { sortPlan } from "./sort.js";
 import {
   queryResultPlan,
   queryStreamPlan,
+  type QueryBatchOpener,
+  type QueryVector,
   type QueryColumns,
   type QueryOpener,
   type QueryResult,
@@ -163,10 +165,15 @@ type QueryRecord<R extends object, C extends QueryColumns> = [R] extends [
   : {
       [K in keyof R as K extends string ? K : never]: Exclude<R[K], undefined>;
     };
-type Added<F extends ColumnMap> = {
-  [K in keyof F]: F[K] extends Expr<infer V> ? V | null : Normalize<F[K]>;
-};
+type AddedValue<V> = V extends Expr<infer U> ? U | null : Normalize<V>;
+type Added<F extends ColumnMap> = { [K in keyof F]: AddedValue<F[K]> };
 type Updated<T extends Row, F extends ColumnMap> = Omit<T, keyof F> & Added<F>;
+// Only one key is written, even when its name is a union.
+type Written<T extends Row, K extends string, V> = K extends unknown
+  ? Record<never, never> extends Record<K, unknown>
+    ? { [P in keyof T]: P extends K ? T[P] | AddedValue<V> : T[P] } & Row
+    : Updated<T, Record<K, V>>
+  : never;
 export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   constructor(readonly plan: Plan) {}
   static fromRows<R extends object>(rows: readonly R[]) {
@@ -195,8 +202,12 @@ export class DataFrame<T extends Row = Row> implements AsyncIterable<T> {
   select(...items: Selection[]): DataFrame {
     return new DataFrame(selectPlan(this.plan, expressions(items)));
   }
-  withColumn<K extends string, V>(name: K, value: V) {
-    return this.withColumns({ [name]: value } as Record<K, V>);
+  withColumn<K extends string, V>(
+    name: K,
+    value: V,
+  ): DataFrame<Written<T, K, V>>;
+  withColumn(name: string, value: unknown): DataFrame {
+    return this.withColumns({ [name]: value });
   }
   withColumns<F extends ColumnMap>(fields: F): DataFrame<Updated<T, F>> {
     const items = Object.entries(fields).map(([n, v]) =>
@@ -544,8 +555,15 @@ export const fromQueryResult = DataFrame.fromQueryResult;
 export function fromQueryStream<
   R extends object,
   const C extends QueryColumns = QueryColumns,
->(open: QueryOpener<R, C>) {
-  return new DataFrame<QueryRecord<R, C>>(queryStreamPlan(open));
+>(open: QueryOpener<R, C>): DataFrame<QueryRecord<R, C>>;
+export function fromQueryStream<
+  const V extends readonly QueryVector[],
+  const C extends QueryColumns = QueryColumns,
+>(open: QueryBatchOpener<V, C>): DataFrame<
+  PositionalRow<C, { [I in keyof V]: ReturnType<V[I]["get"]> }>
+>;
+export function fromQueryStream(open: QueryOpener<object> | QueryBatchOpener) {
+  return new DataFrame(queryStreamPlan(open));
 }
 export function concat(frames: readonly DataFrame[]) {
   if (!frames.length) {

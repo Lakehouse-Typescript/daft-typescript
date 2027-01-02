@@ -321,7 +321,7 @@ chosen at runtime are optional. Check for `undefined` to distinguish a
 missing field from a SQL `null`.
 
 For streaming results, `fromQueryStream` accepts a factory that returns column
-names and an async iterable of rows. Each action opens a fresh cursor. For
+names and an async iterable of rows or column batches. Each action opens a fresh cursor. For
 example, with a `doris-typescript` database named `db` and a `sales` table,
 pass the caller’s abort signal through to the query.
 
@@ -337,6 +337,21 @@ console.log(await frame.limit(10).collect());
 
 The preview closes the cursor after ten rows. Keep the database open until
 the last action completes.
+
+With `spark-sql` or `iceberg-sql`, pass the session's batch stream directly.
+Daft reads each vector while the batch is current and keeps SQL nulls and
+large integers intact.
+
+```ts
+import { fromQueryStream } from "daft-typescript";
+import { SqlSession } from "spark-sql";
+
+const session = new SqlSession();
+const frame = fromQueryStream((options) =>
+  session.streamBatches("SELECT CAST(9007199254740993 AS BIGINT) AS id", options),
+);
+console.log(await frame.collect()); // [{ id: 9007199254740993n }]
+```
 
 ## Prepare image batches
 

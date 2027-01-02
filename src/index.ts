@@ -42,6 +42,9 @@ export {
 } from "./expr.js";
 export type { Source } from "./plan.js";
 export type {
+  QueryBatchOpener,
+  QueryBatchStream,
+  QueryVector,
   QueryColumns,
   QueryResult,
   QueryStream,

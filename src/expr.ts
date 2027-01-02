@@ -384,12 +384,12 @@ export class Expr<T = unknown> {
       return Object.hasOwn(x as object, k) ? (x as Row)[k] : fallback;
     });
   }
-  aggregate<R>(fn: (values: T[]) => MaybePromise<R>): Expr<R> {
+  aggregate<R>(fn: (values: (T | null)[]) => MaybePromise<R>): Expr<R> {
     if (this.scope === "aggregate" || this.scope === "window") {
       throw new Error("Nested aggregate or window function");
     }
     return new Expr<R>(this.name, this.refs, "aggregate", async (b) => [
-      (await fn((await b.vector(this)) as T[])) ?? null,
+      (await fn((await b.vector(this)).slice() as (T | null)[])) ?? null,
     ]);
   }
   reduce(op: Reduction, ddof = 1) {

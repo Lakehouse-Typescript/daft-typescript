@@ -178,3 +178,162 @@ test("named query rows preserve special keys and independent values", async () =
   assert.equal(Object.getPrototypeOf(result[0]), Object.prototype);
   assert.notEqual(result[0], rows[0]);
 });
+
+test("SQL vectors remain lazy through previews, replay and schema inspection", async () => {
+  let opened = 0;
+  let closed = 0;
+  let reads = 0;
+  const frame = fromQueryStream(() => {
+    opened++;
+    return {
+      columns: [{ name: "__proto__" }, { name: "note" }],
+      batches: {
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        async next() {
+          const vectors = [
+            {
+              get: (i) => {
+                reads++;
+                return 9007199254740993n + BigInt(i);
+              },
+            },
+            { get: () => null },
+          ];
+          return { done: false, value: { rowCount: 2, vectors } };
+        },
+        async return() {
+          closed++;
+          return { done: true };
+        },
+      },
+    };
+  });
+  assert.deepEqual(await frame.columnNames(), ["__proto__", "note"]);
+  assert.deepEqual([opened, closed, reads], [1, 1, 0]);
+  const first = { ["__proto__"]: 9007199254740993n, note: null };
+  assert.deepEqual(await frame.limit(1).collect(), [first]);
+  assert.deepEqual([opened, closed, reads], [2, 2, 1]);
+  assert.deepEqual(await frame.limit(2).collect(), [
+    first,
+    { ["__proto__"]: 9007199254740994n, note: null },
+  ]);
+  assert.deepEqual([opened, closed, reads], [3, 3, 3]);
+});
+
+test("query batches validate empty results, widths, counts and missing values", async () => {
+  const frame = (...values) =>
+    fromQueryStream(() => ({
+      columns: ["id"],
+      batches: (async function* () {
+        yield* values;
+      })(),
+    }));
+  assert.deepEqual(await frame().toColumns(), { id: [] });
+  await assert.rejects(frame({ rowCount: 0, vectors: [] }).collect(), /vector/);
+  await assert.rejects(
+    frame({ rowCount: -1, vectors: [] }).collect(),
+    /row count/,
+  );
+  await assert.rejects(
+    frame({ rowCount: 1, vectors: [{ get: () => undefined }] }).collect(),
+    /value/,
+  );
+});
+
+test("preserves primary read errors and cancellation across cursor cleanup", async () => {
+  for (const kind of ["batches", "rows"]) {
+    for (const cancel of [true, false]) {
+      const controller = new AbortController();
+      const reason = { stop: true };
+      const failure = new Error("read");
+      let closed = 0;
+      const frame = fromQueryStream(({ signal }) => ({
+        columns: ["id"],
+        [kind]: {
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+          async next() {
+            assert.equal(signal, controller.signal);
+            if (cancel) controller.abort(reason);
+            throw failure;
+          },
+          async return() {
+            closed++;
+            throw new Error("close");
+          },
+        },
+      }));
+      await assert.rejects(
+        frame.collect({ signal: controller.signal }),
+        (error) => error === (cancel ? reason : failure),
+      );
+      assert.equal(closed, 1);
+    }
+  }
+});
+
+test(
+  "cancellation interrupts blocked reads and requests cleanup once",
+  { timeout: 2000 },
+  async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers();
+    let closed = 0;
+    const rows = {
+      [Symbol.asyncIterator]() {
+        return this;
+      },
+      next() {
+        started.resolve();
+        return new Promise(() => {});
+      },
+      return() {
+        closed++;
+        return new Promise(() => {});
+      },
+    };
+    const pending = fromQueryStream(() => ({ columns: ["id"], rows })).collect(
+      controller,
+    );
+    await started.promise;
+    const reason = { stop: true };
+    controller.abort(reason);
+    await assert.rejects(pending, (error) => error === reason);
+    assert.equal(closed, 1);
+  },
+);
+
+test(
+  "a late opener releases its cursor after cancellation",
+  { timeout: 2000 },
+  async () => {
+    const controller = new AbortController();
+    const opening = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const closed = Promise.withResolvers();
+    const pending = fromQueryStream(() => {
+      started.resolve();
+      return opening.promise;
+    }).collect(controller);
+    await started.promise;
+    controller.abort(null);
+    await assert.rejects(pending, (error) => error === null);
+    opening.resolve({
+      columns: ["id"],
+      rows: {
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        next: assert.fail,
+        async return() {
+          closed.resolve();
+          return { done: true };
+        },
+      },
+    });
+    await closed.promise;
+  },
+);
