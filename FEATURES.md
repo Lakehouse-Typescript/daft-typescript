@@ -112,7 +112,7 @@ The execution defaults are 256 rows per batch and eight concurrent callbacks per
 - Full sorting, windows, `toArrow()`, Arrow file writes and inferred Parquet writes materialize their inputs.
 - `map` supports asynchronous one-to-one transformations. Expression `mapBatches` returns one result per eligible value. DataFrame `mapBatches` accepts a different output row count. Set `columns` for an explicit output schema. `udf` and `batchUdf` turn reusable functions into expression builders.
 - Concurrent DataFrame batch callbacks receive an `AbortSignal` as their second argument. Forward it to cancellable work. When a preview finishes early or a batch fails, Daft signals pending callbacks and waits for their cleanup.
-- Expressions skip null inputs by default. Set `skipNulls: false` to pass them to a callback. `onError: "null"` isolates row failures for scalar calls and batch failures for batch calls.
+- Expressions skip null inputs by default. Set `skipNulls: false` to pass them to a callback. TypeScript includes `null` in each callback input when this option is false or can vary at runtime. For example, `price.map(n => n?.toFixed(2) ?? "missing", { skipNulls: false })` formats both cases. `onError: "null"` isolates row failures for scalar calls and batch failures for batch calls.
 - `rayBatches(runtime, task)` sends batches to a registered Ray TypeScript worker module. The calling application owns the runtime. See [the worker example](examples/ray.mjs).
 
 ## Files and storage

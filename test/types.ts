@@ -189,3 +189,21 @@ export function scanArrowBatches(batch: RecordBatch) {
   fromArrow(query.intoArrowBatches());
   return query;
 }
+
+const amounts = fromRows([{ price: 2 }, { price: null }]).col("price");
+amounts.map((v) => v.toFixed());
+amounts.mapBatches((xs) => xs.map((v) => v.toFixed()), { skipNulls: true });
+amounts.map((v) => v?.toFixed() ?? "missing", { skipNulls: false });
+const skipNulls: boolean = Math.random() > 0.5;
+// @ts-expect-error The scalar can be null.
+amounts.map((v) => v.toFixed(), { skipNulls: false });
+// @ts-expect-error A dynamic option can include nulls in the batch.
+amounts.mapBatches((xs) => xs.map((v) => v.toFixed()), { skipNulls });
+// @ts-expect-error Each argument may be null independently.
+udf((x: number | null, y: number) => (x ?? 0) + y, { skipNulls: false });
+// @ts-expect-error Batch functions also receive nulls.
+batchUdf((xs: number[]) => xs, { skipNulls: false });
+udf((n: number | null) => n ?? 0, { skipNulls: false })(amounts);
+batchUdf((xs: (number | null)[]) => xs.map((n) => n ?? 0), { skipNulls })(
+  amounts,
+);

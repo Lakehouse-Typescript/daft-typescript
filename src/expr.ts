@@ -46,13 +46,19 @@ export type Column = string | Expr;
 export type Selection = Column | readonly Column[];
 export type Scope = "literal" | "row" | "aggregate" | "window";
 type Evaluator = (batch: Batch) => MaybePromise<unknown[]>;
-export interface UdfOptions {
+// A runtime boolean can opt into nulls, even when its value is unknown here.
+export type UdfInput<T, Skip extends boolean> =
+  T | (false extends Skip ? null : never);
+
+export interface UdfOptions<Skip extends boolean = boolean> {
   onError?: OnError;
   concurrency?: number;
-  skipNulls?: boolean;
+  skipNulls?: Skip;
   name?: string;
 }
-export interface BatchOptions extends UdfOptions {
+export interface BatchOptions<
+  Skip extends boolean = boolean,
+> extends UdfOptions<Skip> {
   batchSize?: number;
 }
 export function asExpr(colOrName: Column) {
@@ -137,9 +143,9 @@ export class Expr<T = unknown> {
   zip<R>(other: unknown, fn: (a: T, b: unknown) => R): Expr<R> {
     return combine([this, literal(other)], (a, b) => fn(a as T, b));
   }
-  map<R>(
-    fn: (value: T, signal?: AbortSignal) => MaybePromise<R>,
-    options: UdfOptions = {},
+  map<R, Skip extends boolean = true>(
+    fn: (value: UdfInput<T, Skip>, signal?: AbortSignal) => MaybePromise<R>,
+    options: UdfOptions<Skip> = {},
   ): Expr<R> {
     return new Expr<R>(
       options.name ?? this.name,
@@ -156,7 +162,8 @@ export class Expr<T = unknown> {
               return null;
             }
             try {
-              return (await fn(value as T, b.ctx.signal)) ?? null;
+              const input = (value ?? null) as UdfInput<T, Skip>;
+              return (await fn(input, b.ctx.signal)) ?? null;
             } catch (error) {
               b.ctx.signal?.throwIfAborted();
               if (options.onError === "null") {
@@ -172,9 +179,12 @@ export class Expr<T = unknown> {
       },
     );
   }
-  mapBatches<R>(
-    fn: (values: T[], signal?: AbortSignal) => MaybePromise<readonly R[]>,
-    options: BatchOptions = {},
+  mapBatches<R, Skip extends boolean = true>(
+    fn: (
+      values: UdfInput<T, Skip>[],
+      signal?: AbortSignal,
+    ) => MaybePromise<readonly R[]>,
+    options: BatchOptions<Skip> = {},
   ): Expr<R> {
     if (this.scope === "aggregate") {
       throw new Error("Batch functions expect row input");
@@ -207,7 +217,7 @@ export class Expr<T = unknown> {
             let result: readonly R[];
             try {
               result = await fn(
-                group.map((i) => input[i] as T),
+                group.map((i) => (input[i] ?? null) as UdfInput<T, Skip>),
                 b.ctx.signal,
               );
             } catch (error) {

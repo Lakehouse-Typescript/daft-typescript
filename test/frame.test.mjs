@@ -666,3 +666,24 @@ test("implicit group reductions use non-key fields and stream schema discovery o
     y: [10],
   });
 });
+
+test("scalar and batch functions can handle nulls explicitly", async () => {
+  const frame = fromRows([{ price: 2 }, { price: null }]);
+  const price = frame.col("price");
+  const format = (n) => (n === null ? "missing" : n.toFixed(2));
+  const batch = (values) => values.map(format);
+  const options = { skipNulls: false };
+  for (const expr of [
+    price.map(format, options),
+    price.mapBatches(batch, options),
+    udf(format, options)(price),
+    batchUdf(batch, options)(price),
+  ]) {
+    assert.deepEqual(await frame.select(expr.alias("v")).toColumns(), {
+      v: ["2.00", "missing"],
+    });
+  }
+  assert.deepEqual(await frame.select(price.map(format)).toColumns(), {
+    price: ["2.00", null],
+  });
+});

@@ -1,6 +1,6 @@
 import { Tensor, torch, type TensorData } from "pytorch-typescript";
 import { integer, listValue, numberValue, type MaybePromise } from "./core.js";
-import type { BatchOptions, Expr } from "./expr.js";
+import type { BatchOptions, Expr, UdfInput } from "./expr.js";
 
 export type Vector = readonly number[] | Float32Array | Float64Array | Tensor;
 export type Metric =
@@ -223,7 +223,9 @@ function unitVector(values: Components) {
 export function normalize(x: unknown) {
   return unitVector(embeddingComponents(x));
 }
-export interface EmbeddingOptions extends BatchOptions {
+export interface EmbeddingOptions<
+  Skip extends boolean = boolean,
+> extends BatchOptions<Skip> {
   dimensions?: number;
   normalize?: boolean;
 }
@@ -231,10 +233,10 @@ export type Embedder<T> = (
   batch: T[],
   signal?: AbortSignal,
 ) => MaybePromise<readonly Vector[]>;
-export function embed<T>(
+export function embed<T, Skip extends boolean = true>(
   input: Expr<T>,
-  model: Embedder<T>,
-  options: EmbeddingOptions = {},
+  model: Embedder<UdfInput<T, Skip>>,
+  options: EmbeddingOptions<Skip> = {},
 ) {
   return input.mapBatches(async (batch, signal) => {
     const output = await model(batch, signal);

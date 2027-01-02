@@ -1,4 +1,4 @@
-import { asExpr, col, type Column, type Expr } from "./expr.js";
+import { asExpr, col, type Column, type Expr, type UdfInput } from "./expr.js";
 import { embed, type Embedder, type EmbeddingOptions } from "./vectors.js";
 import type { DownloadOptions } from "./files.js";
 import type { ImageOptions, ImageValue, PixelOptions } from "./images.js";
@@ -79,15 +79,15 @@ export const cosineDistance = (a: Column, b: unknown) =>
 export const euclideanDistance = (a: Column, b: unknown) =>
   asExpr(a).embedding.euclideanDistance(b);
 export const dotProduct = (a: Column, b: unknown) => asExpr(a).embedding.dot(b);
-export const embedText = (
+export const embedText = <Skip extends boolean = true>(
   c: string | Expr<string>,
-  model: Embedder<string>,
-  options?: EmbeddingOptions,
+  model: Embedder<UdfInput<string, Skip>>,
+  options?: EmbeddingOptions<Skip>,
 ) => embed(typeof c === "string" ? col<string>(c) : c, model, options);
-export const embedImage = (
+export const embedImage = <Skip extends boolean = true>(
   c: string | Expr<ImageValue>,
-  model: Embedder<ImageValue>,
-  options?: EmbeddingOptions,
+  model: Embedder<UdfInput<ImageValue, Skip>>,
+  options?: EmbeddingOptions<Skip>,
 ) => embed(typeof c === "string" ? col<ImageValue>(c) : c, model, options);
 
 export {
